@@ -54,10 +54,21 @@ export function wordTimingsForLine(text: string, duration: number, beatsInWindow
   } else {
     for (let i = 0; i < tokens.length; i++) starts.push((duration * i) / tokens.length);
   }
+  // Clamp after rounding: a raw-float duration like
+  // 0.5999999999999996 rounds UP to 0.6, so an unclamped last word
+  // would end past the cue it was timed inside. A generator must
+  // never emit a timing outside the window it was given — the last
+  // word's end is min(rounded duration, duration) and every start
+  // stays strictly inside the cue.
+  const cueEnd = Math.min(+duration.toFixed(3), duration);
+  const clampedStarts = starts.map((s) => {
+    const rounded = +s.toFixed(3);
+    return rounded < duration ? rounded : Math.max(0, +(duration - 0.001).toFixed(3));
+  });
   return tokens.map((w, i) => ({
     text: w,
-    start: +starts[i].toFixed(3),
-    end: +(i + 1 < tokens.length ? starts[i + 1] : duration).toFixed(3),
+    start: clampedStarts[i],
+    end: i + 1 < tokens.length ? clampedStarts[i + 1] : cueEnd,
   }));
 }
 

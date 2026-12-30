@@ -1,8 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import { convertPromoTextToCaptions, wordTimingsForLine } from './viralCaptions';
-import { buildSlamProject } from './recipes';
+import {
+  buildCountdownProject, buildKineticProject, buildLineupProject, buildLogoProject,
+  buildNewsflashProject, buildSlamProject, buildStackProject, buildVersusProject,
+  type PromoRecipeId, type PromoTexts,
+} from './recipes';
+import { tilingBands } from './analyze';
+import { applyHomecoming, applyStageBackdrop } from './camera';
+import { enforceTextLayout } from './layout';
 import { createDefaultProject } from '../projects/persistence';
-import type { MediaAsset } from '../../types/timeline';
+import { validateProject } from '../timeline/validation';
+import type { MediaAsset, Project } from '../../types/timeline';
 
 const asset: MediaAsset = {
   id: 'art1', type: 'image', fileName: 'poster.png', fileSize: 10, mimeType: 'image/png',
@@ -37,6 +45,22 @@ describe('wordTimingsForLine', () => {
     const words = wordTimingsForLine('A B C D E', 3, [0.2, 0.9]);
     for (let i = 1; i < words.length; i++) expect(words[i].start).toBeGreaterThanOrEqual(words[i - 1].start);
     expect(words[words.length - 1].end).toBe(3);
+  });
+
+  it('R50: a raw-float duration that rounds up never pushes the last word past the cue', () => {
+    // The 15s-layout failure: duration 0.5999999999999996, whose
+    // 3-decimal rounding is 0.6 — the old code emitted end 0.6 and
+    // the zero-tolerance validator rejected the whole project.
+    const duration = 0.5999999999999996;
+    const words = wordTimingsForLine('TICKETS: LINK IN BIO', duration, []);
+    expect(words).toHaveLength(4);
+    expect(words[3].end).toBeLessThanOrEqual(duration);
+    for (const w of words) {
+      expect(w.start).toBeGreaterThanOrEqual(0);
+      expect(w.start).toBeLessThan(duration);
+      expect(w.end).toBeLessThanOrEqual(duration);
+      expect(w.end).toBeGreaterThan(w.start);
+    }
   });
 });
 
@@ -78,4 +102,108 @@ describe('convertPromoTextToCaptions', () => {
     const project = buildSlamProject(base, asset, { hook1: 'HELLO', hook2: '', sub: '', cta: '' }, { duration: 8 });
     expect(convertPromoTextToCaptions(project, ['SOMETHING ELSE'], [])).toBe(project);
   });
+});
+
+/* R50 sweep: every recipe PromoPage offers × every length it offers
+   (10/12/15s — the duration chips in PromoPage) × both real flyers'
+   field texts, built the way PromoPage builds (recipe builder →
+   stage backdrop / homecoming / text layout → caption conversion,
+   no track so no beats) and validated whole. Any caption timing
+   that escapes its cue fails the project at save — this pins that
+   no recipe/length/text combination can produce one. */
+function sweepAsset(id: string, width: number, height: number): MediaAsset {
+  return {
+    id, kind: 'image', storageUrl: `https://example.com/${id}.png`, fileName: `${id}.png`,
+    sizeBytes: 1000, mimeType: 'image/png', width, height, createdAt: 0,
+  } as unknown as MediaAsset;
+}
+
+function buildPromoForSweep(recipe: PromoRecipeId, texts: PromoTexts, duration: number): Project {
+  let project = createDefaultProject('u1', 'Sweep', 1080, 1920, { watermarkEnabled: false });
+  const opts = { duration };
+  const art = sweepAsset('art', 1080, 1920);
+  switch (recipe) {
+    case 'slam':
+      project = buildSlamProject(project, art, texts, { ...opts, variant: 'slam' });
+      break;
+    case 'spin-slam':
+      project = buildSlamProject(project, art, texts, { ...opts, variant: 'spin' });
+      break;
+    case 'countdown':
+      project = buildCountdownProject(project, art, texts, opts);
+      break;
+    case 'newsflash':
+      project = buildNewsflashProject(project, art, texts, opts);
+      break;
+    case 'versus':
+      project = buildVersusProject(project, sweepAsset('va', 900, 900), sweepAsset('vb', 900, 900), texts, opts);
+      break;
+    case 'lineup':
+      project = buildLineupProject(project, [
+        { asset: sweepAsset('poster', 1080, 1350), name: 'POSTER' },
+        { asset: sweepAsset('solo1', 800, 1000), name: 'SOLO ONE' },
+        { asset: sweepAsset('solo2', 800, 1000), name: 'SOLO TWO' },
+      ], texts, opts);
+      break;
+    case 'flyer-stack':
+      project = buildStackProject(project, [sweepAsset('s1', 800, 1000), sweepAsset('s2', 800, 1000), sweepAsset('s3', 800, 1000)], texts, opts);
+      break;
+    case 'logo-build': {
+      const strips = tilingBands(3).map((band, i) => ({
+        asset: sweepAsset(`strip${i}`, 1080, Math.max(40, Math.round(1920 * (band.y1 - band.y0)))), band,
+      }));
+      project = buildLogoProject(project, strips, texts, opts);
+      break;
+    }
+    default: {
+      const slices = tilingBands(5).map((band, i) => ({
+        asset: sweepAsset(`band${i}`, 1080, Math.max(40, Math.round(1920 * (band.y1 - band.y0)))), band,
+      }));
+      project = buildKineticProject(project, art, slices, texts, opts);
+      break;
+    }
+  }
+  project = applyStageBackdrop(project);
+  project = applyHomecoming(project);
+  project = enforceTextLayout(project);
+  return convertPromoTextToCaptions(
+    project,
+    [texts.hook1 ?? '', texts.hook2 ?? '', texts.sub ?? '', texts.cta ?? ''],
+    [],
+  );
+}
+
+describe('R50 sweep — every recipe × every offered length validates after caption conversion', () => {
+  const recipes: PromoRecipeId[] = [
+    'kinetic-build', 'logo-build', 'slam', 'spin-slam',
+    'countdown', 'newsflash', 'lineup', 'versus', 'flyer-stack',
+  ];
+  const lengths = [10, 12, 15];
+  const fieldSets: Array<{ label: string; texts: PromoTexts }> = [
+    {
+      label: 'Filmstar',
+      texts: { hook1: 'PARTY LIKE', hook2: 'FILMSTAR', cta: 'TICKETS: LINK IN BIO', sub: 'ONE NIGHT ONLY' },
+    },
+    {
+      label: "S'mores",
+      texts: {
+        hook1: 'SUNDAY JANUARY 3RD', hook2: 'PALMS ROYAL',
+        sub: 'WITH TOP DJS SPINNING LIVE', cta: 'GET TICKETS: WWW.EVENTBRITE.COM',
+      },
+    },
+  ];
+  for (const { label, texts } of fieldSets) {
+    for (const recipe of recipes) {
+      for (const duration of lengths) {
+        it(`${label} / ${recipe} / ${duration}s: zero validation errors`, () => {
+          const project = buildPromoForSweep(recipe, texts, duration);
+          // The sweep is not vacuous: the conversion really ran.
+          expect(project.items.some((i) => i.type === 'caption')).toBe(true);
+          const result = validateProject(project);
+          expect(result.errors).toEqual([]);
+          expect(result.valid).toBe(true);
+        });
+      }
+    }
+  }
 });

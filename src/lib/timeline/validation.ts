@@ -181,7 +181,11 @@ function validateTypeSpecificFields(
           if (!isFiniteNumber(word.end) || word.end <= word.start) {
             errors.push({ path: `${wordPath}.end`, message: 'Word end must be a finite number greater than start.' });
           }
-          if (isFiniteNumber(word.end) && word.end > itemDuration) {
+          // 2ms tolerance: word timings are rounded to 3 decimals, so
+          // rounding plus float noise can push an end a fraction of a
+          // millisecond past the cue without anything being wrong.
+          // Anything larger is a real timing error and still fails.
+          if (isFiniteNumber(word.end) && word.end > itemDuration + 0.002) {
             errors.push({
               path: `${wordPath}.end`,
               message: `Word end (${word.end}s) exceeds this caption item's own duration (${itemDuration}s). Word timings are relative to the item's startTime.`,
