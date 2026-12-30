@@ -1083,9 +1083,23 @@ export class MediabunnyRenderer implements Renderer {
             if (!asset) return Promise.resolve();
             const el = getImageEl(asset.id, asset.storageUrl);
             return new Promise<void>((resolve) => {
-              if (el.complete) return resolve();
+              // R50 hardening (mirrors the canvas2d pipeline): a failed
+              // image load is REQUIRED-media failure — it is collected
+              // into failedMedia and aborts the export honestly below,
+              // never silently skipped into a captions-over-background
+              // render. `complete` alone is not proof of load: an image
+              // that errored before listeners attached is also complete,
+              // with naturalWidth 0.
+              const fail = () => {
+                failedMedia.push(asset.fileName || asset.id);
+                resolve();
+              };
+              if (el.complete) {
+                if (el.naturalWidth > 0) return resolve();
+                return fail();
+              }
               el.addEventListener('load', () => resolve(), { once: true });
-              el.addEventListener('error', () => resolve(), { once: true });
+              el.addEventListener('error', fail, { once: true });
             });
           }
           return Promise.resolve();

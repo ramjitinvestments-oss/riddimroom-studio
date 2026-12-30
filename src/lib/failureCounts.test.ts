@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { recordFailure, isFailureKind } from './failureCounts';
+import { recordFailure, isFailureKind, describeFailureCause } from './failureCounts';
+import { sanitizeFailureCause } from '../../api/failure-count';
 import {
   failureDayKey,
   buildFailureIncrement,
@@ -83,6 +84,41 @@ describe('R40 P-28 — client recorder', () => {
     expect(() => recordFailure('save', 'tok-1', broken)).not.toThrow();
     recordFailure('export', null, fetcher); // no token: no call at all
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('R50: with a cause, the payload carries the RAW error name + message (not the humanized string)', async () => {
+    const fetcher = vi.fn(async () => ({ ok: true }));
+    const raw = new Error('ffmpeg exited with code 1: moov atom not found');
+    raw.name = 'Mp4TranscodeError';
+    recordFailure('export', 'tok-1', fetcher, raw);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [, init] = fetcher.mock.calls[0] as unknown as [string, { body: string }];
+    expect(JSON.parse(init.body)).toEqual({
+      kind: 'export',
+      cause: { name: 'Mp4TranscodeError', message: 'ffmpeg exited with code 1: moov atom not found' },
+    });
+  });
+
+  it('R50: describeFailureCause normalizes strings/objects and bounds length', () => {
+    expect(describeFailureCause(undefined)).toBeUndefined();
+    expect(describeFailureCause(null)).toBeUndefined();
+    expect(describeFailureCause('plain string failure')).toEqual({ name: 'Error', message: 'plain string failure' });
+    expect(describeFailureCause({ name: 'SecurityError', message: 'tainted canvas' })).toEqual({
+      name: 'SecurityError',
+      message: 'tainted canvas',
+    });
+    const long = describeFailureCause(new Error('x'.repeat(900)));
+    expect(long?.message.length).toBe(500);
+  });
+
+  it('R50: the endpoint sanitizer accepts only bounded string causes', () => {
+    expect(sanitizeFailureCause({ name: 'TypeError', message: 'boom' })).toEqual({ name: 'TypeError', message: 'boom' });
+    expect(sanitizeFailureCause({ message: 'boom' })).toEqual({ name: 'Error', message: 'boom' });
+    expect(sanitizeFailureCause({ name: 'X', message: '' })).toBeNull();
+    expect(sanitizeFailureCause({ name: 'X', message: 42 })).toBeNull();
+    expect(sanitizeFailureCause('nope')).toBeNull();
+    expect(sanitizeFailureCause(undefined)).toBeNull();
+    expect(sanitizeFailureCause({ message: 'y'.repeat(900) })?.message.length).toBe(500);
   });
 
   it('only the three kinds are valid', () => {

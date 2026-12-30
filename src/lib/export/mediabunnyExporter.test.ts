@@ -653,4 +653,16 @@ describe('R40 P-12 — runtime fallback at the selection point', () => {
     expect(webCodecsAvailable({ VideoEncoder: function () {} })).toBe(false);
     expect(webCodecsAvailable({})).toBe(false);
   });
+
+  it('R50 hardening: the mediabunny image preload routes errors into failedMedia, not a silent resolve', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { dirname, join } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'mediabunnyExporter.ts'), 'utf8');
+    const start = src.indexOf("if (item.type === 'image')");
+    const imageBranch = src.slice(start, start + 1400);
+    expect(imageBranch).toContain('failedMedia.push(asset.fileName || asset.id)');
+    expect(imageBranch).toContain('naturalWidth > 0');
+    expect(imageBranch).not.toContain("addEventListener('error', () => resolve()");
+  });
 });

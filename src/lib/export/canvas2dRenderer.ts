@@ -167,11 +167,16 @@ export class Canvas2DRenderer implements Renderer {
 
     // Preload everything referenced by the project up front so the render
     // loop never stalls mid-recording waiting on a network fetch.
-    // Video/audio items are REQUIRED media: one that fails to load (e.g.
-    // the bucket refuses the crossOrigin fetch because CORS isn't applied
-    // for this origin) is collected here and aborts the export below —
-    // the old behavior (resolve on error and record anyway) is exactly
-    // how users ended up with a black, silent MP4 and no explanation.
+    // Video/audio AND image items are REQUIRED media: one that fails to
+    // load (e.g. the bucket refuses the crossOrigin fetch because CORS
+    // isn't applied for this origin) is collected here and aborts the
+    // export below — the old behavior (resolve on error and record
+    // anyway) is exactly how users ended up with a black, silent MP4
+    // and no explanation. Images used to be the exception (resolve
+    // silently on error); that produced exports with captions over a
+    // background where the photo/logo belonged, so they now fail the
+    // same honest way as video/audio. The `isImageReady` gate in the
+    // compositor remains only as a backstop, never as the failure path.
     const failedMedia: string[] = [];
     await Promise.all(
       project.items.map((item) => {
@@ -196,9 +201,18 @@ export class Canvas2DRenderer implements Renderer {
           if (!asset) return Promise.resolve();
           const el = getImageEl(asset.id, asset.storageUrl);
           return new Promise<void>((resolve) => {
-            if (el.complete) return resolve();
+            const fail = () => {
+              failedMedia.push(asset.fileName || asset.id);
+              resolve();
+            };
+            if (el.complete) {
+              // `complete` is also true for an image that already FAILED
+              // before the listeners below could attach — only a decoded
+              // image (naturalWidth > 0) counts as loaded.
+              return el.naturalWidth > 0 ? resolve() : fail();
+            }
             el.addEventListener('load', () => resolve(), { once: true });
-            el.addEventListener('error', () => resolve(), { once: true });
+            el.addEventListener('error', fail, { once: true });
           });
         }
         return Promise.resolve();

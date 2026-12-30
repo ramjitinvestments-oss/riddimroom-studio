@@ -90,6 +90,11 @@ async function measureLoudness(blob: Blob): Promise<LoudnessReading | null> {
  * R40 P-28: a settled final failure (not a refusal — the duration
  * gate and the daily limit above return before this point and are
  * never counted) records one failure count, fire-and-forget.
+ *
+ * R50: every one of those recordFailure calls now also passes the RAW
+ * underlying error (name + message) as the telemetry cause, so the
+ * next real failure leaves server-side evidence. The user-facing
+ * message is unchanged — it still comes only from humanizeExportError.
  */
 export function ExportPanel() {
   const { project } = useProject();
@@ -224,7 +229,15 @@ export function ExportPanel() {
       if (!validation.valid) {
         setError(humanizeExportError(validation.error));
         setStatus('error');
-        recordFailure('export', idToken);
+        // R50: telemetry carries the raw evidence (the finished blob's
+        // actual size/type/duration) — the user still sees only the
+        // mapped message above.
+        recordFailure(
+          'export',
+          idToken,
+          undefined,
+          `Render validation failed: ${validation.error ?? 'invalid output'} (blob ${result.blob.size} bytes, type "${result.blob.type}", ${result.durationSeconds}s, engine ${engine})`,
+        );
         return;
       }
 
@@ -243,7 +256,7 @@ export function ExportPanel() {
         } catch (convertErr: any) {
           setError(humanizeExportError(convertErr));
           setStatus('error');
-          recordFailure('export', idToken);
+          recordFailure('export', idToken, undefined, convertErr);
           return;
         }
       }
@@ -261,7 +274,7 @@ export function ExportPanel() {
       } else {
         setError(humanizeExportError(err));
         setStatus('error');
-        recordFailure('export', idToken);
+        recordFailure('export', idToken, undefined, err);
       }
     } finally {
       abortRef.current = null;
