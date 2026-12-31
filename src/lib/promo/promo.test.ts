@@ -480,3 +480,15 @@ describe('R54 clean frame — frame 0 is the sharp plate', () => {
     }
   });
 });
+
+describe('R54 clean frame — rollout openings', () => {
+  const art = fakeAsset('r54-nf', 1080, 1350);
+  const texts = { hook1: 'BIG NEWS', hook2: 'TONIGHT', cta: 'LINK IN BIO', sub: 'SAT • DEC 20' };
+
+  it('newsflash stage art carries no entrance — an entrance ramps opacity from 0 at frame 0', () => {
+    const p = buildNewsflashProject(createDefaultProject('u', 'NF'), art, texts, { duration: 12 });
+    const stage = (p.items.filter((i) => i.type === 'image') as Array<{ startTime: number; animation?: unknown }>)[0];
+    expect(stage.startTime).toBe(0);
+    expect(stage.animation).toBeUndefined();
+  });
+});

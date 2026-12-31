@@ -672,9 +672,15 @@ export function buildNewsflashProject(
 
   next = addItem(next, imageItem(next, trackId, art, rect, {
     // R51 OPEN BRIGHT: the stage art is on stage from frame 0
-    // (was 0.2s of black first); the glitch entrance is the motion.
+    // (was 0.2s of black first).
+    // R54: NO entrance on the stage art. The 'glitch' entrance
+    // ramps the item's opacity from 0 over its window (the
+    // compositor's applyEnterExitOpacity), so frame 0 showed only
+    // the dim blurred backdrop — a dim/partial open, which the
+    // owner's clean-frame law bans. The art now stands at full
+    // opacity from frame 0; the recipe's glitch character still
+    // lands on the photo cuts.
     startTime: 0, endTime: D, zIndex: 10,
-    animation: { entrance: 'glitch', intensity: skin.energy },
     motion: { type: 'light-sweep', intensity: 0.8 }, colorGrade: skin.grade,
   }));
   const pulse = opts?.pulse;
