@@ -77,3 +77,24 @@ describe('stage backdrop cover (R15)', () => {
     expect(h).toBeGreaterThanOrEqual(1920);
   });
 });
+
+describe('R51 blurred backdrop fill', () => {
+  it('the stage backdrop is flagged for blur so its printed text cannot echo', async () => {
+    const { applyStageBackdrop } = await import('./camera');
+    const art = fakeAsset('wide', 1536, 1024);
+    let project = createDefaultProject('u', 'B', 1080, 1920);
+    project = addMediaAsset(project, art);
+    const track = project.tracks.find((t) => t.type === 'image')!;
+    const hero: ImageTimelineItem = {
+      id: generateTimelineId('item'), type: 'image', trackId: track.id, visible: true,
+      mediaAssetId: 'wide', role: 'graphic',
+      position: { x: 50, y: 50 }, scale: 4, rotation: 0, opacity: 1,
+      startTime: 0, endTime: 10, zIndex: 10,
+    };
+    project = addItem(project, hero);
+    const staged = applyStageBackdrop(project);
+    const backdrop = staged.items.find((i) => i.type === 'image' && (i as ImageTimelineItem).opacity < 0.9) as ImageTimelineItem;
+    expect(backdrop).toBeTruthy();
+    expect(backdrop.backdropBlur).toBe(true);
+  });
+});

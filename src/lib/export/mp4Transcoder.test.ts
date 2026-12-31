@@ -6,7 +6,13 @@ import {
   TRANSCODE_PROGRESS_STALL_MS,
   TRANSCODE_PROGRESS_WATCHDOG_INTERVAL_MS,
 } from './transcoderAssets';
-import { withTimeout, Mp4TranscodeError, TranscoderLoadTimeoutError } from './mp4Transcoder';
+import {
+  withTimeout,
+  Mp4TranscodeError,
+  TranscoderLoadTimeoutError,
+  buildMp4TranscodeArgs,
+  MP4_VIDEO_FILTER,
+} from './mp4Transcoder';
 
 describe('getTranscoderAssetConfig (self-hosted engine assets)', () => {
   const config = getTranscoderAssetConfig();
@@ -90,6 +96,57 @@ describe('withTimeout', () => {
     // The wrapped promise rejecting afterwards must be silently observed.
     rejectLater(new Error('late failure'));
     await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+});
+
+describe('buildMp4TranscodeArgs (delivery colour range)', () => {
+  const args = buildMp4TranscodeArgs('input.webm', 'output.mp4', 30, 20, 192);
+
+  it('pins the exact argument list (fps fix, codec, CRF, AAC, faststart unchanged)', () => {
+    expect(args).toEqual([
+      '-i', 'input.webm',
+      '-r', '30',
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-crf', '20',
+      '-vf', MP4_VIDEO_FILTER,
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      '-movflags', '+faststart',
+      'output.mp4',
+    ]);
+  });
+
+  it('converts the full-range WebM to LIMITED-range yuv420p in the filter chain', () => {
+    // The recorded WebM is full range (pc); without the scale conversion
+    // libx264 preserves it and the MP4 probes as yuvj420p. The house
+    // delivery standard is yuv420p limited (tv) range.
+    expect(MP4_VIDEO_FILTER).toContain('scale=in_range=pc:out_range=tv');
+    expect(MP4_VIDEO_FILTER).toContain('format=yuv420p');
+    expect(MP4_VIDEO_FILTER).toContain('setparams=range=limited');
+  });
+
+  it('stamps the bt709 colour description alongside the limited range', () => {
+    // Verified against the shipped ffmpeg-core: scale + range alone
+    // probes as color_range=unknown; the range only reads back as `tv`
+    // once the bt709 primaries/transfer/matrix are stamped with it.
+    expect(MP4_VIDEO_FILTER).toContain('color_primaries=bt709');
+    expect(MP4_VIDEO_FILTER).toContain('color_trc=bt709');
+    expect(MP4_VIDEO_FILTER).toContain('colorspace=bt709');
+  });
+
+  it('keeps the filter chain the single source for pixel format and range', () => {
+    // No second, potentially conflicting directive beside the -vf chain.
+    expect(args).not.toContain('-pix_fmt');
+    expect(args).not.toContain('-color_range');
+    expect(args.filter((a) => a === '-vf')).toHaveLength(1);
+  });
+
+  it('interpolates fps, CRF and audio bitrate from the caller', () => {
+    const custom = buildMp4TranscodeArgs('in.webm', 'out.mp4', 24, 18, 128);
+    expect(custom[custom.indexOf('-r') + 1]).toBe('24');
+    expect(custom[custom.indexOf('-crf') + 1]).toBe('18');
+    expect(custom[custom.indexOf('-b:a') + 1]).toBe('128k');
   });
 });
 

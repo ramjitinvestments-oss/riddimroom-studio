@@ -1484,6 +1484,14 @@ function drawImageItem(
       : 1;
   const w = tileBox ? tileBox.w * (effective.scale / (item.scale || 1)) : baseWidth;
   const h = tileBox ? tileBox.h * (effective.scale / (item.scale || 1)) : baseWidth * aspect;
+  // R51 backdrop fill: a flagged backdrop copy is drawn BLURRED
+  // (strong enough that the artwork's own printed text is illegible
+  // in the fill) and overscanned, so the blur's soft edge never
+  // shows inside the frame. Unflagged items draw exactly as before.
+  const backdropBlurPx = item.backdropBlur ? Math.max(24, canvasWidth * 0.045) : 0;
+  const overscan = backdropBlurPx > 0 ? 1 + (2 * backdropBlurPx) / Math.max(1, Math.min(w, h)) : 1;
+  const dw = w * overscan;
+  const dh = h * overscan;
   // R36 hold: same rule as drawVideoItem — resting transform, full
   // strength (no exit/fade ramp), motion settled at progress 1.
   const itemDuration = item.endTime - item.startTime;
@@ -1513,8 +1521,8 @@ function drawImageItem(
           c.scale(-1, 1);
         }
         if (coverActive) {
-          const s = croppedCoverSourceRect(img.naturalWidth, img.naturalHeight, w, h, hasCrop ? crop : undefined, item);
-          c.drawImage(img, s.sx, s.sy, s.sw, s.sh, -w / 2, -h / 2, w, h);
+          const s = croppedCoverSourceRect(img.naturalWidth, img.naturalHeight, dw, dh, hasCrop ? crop : undefined, item);
+          c.drawImage(img, s.sx, s.sy, s.sw, s.sh, -dw / 2, -dh / 2, dw, dh);
         } else if (hasCrop) {
           c.drawImage(
             img,
@@ -1522,13 +1530,13 @@ function drawImageItem(
             (crop.y / 100) * img.naturalHeight,
             (crop.width / 100) * img.naturalWidth,
             (crop.height / 100) * img.naturalHeight,
-            -w / 2,
-            -h / 2,
-            w,
-            h,
+            -dw / 2,
+            -dh / 2,
+            dw,
+            dh,
           );
         } else {
-          c.drawImage(img, -w / 2, -h / 2, w, h);
+          c.drawImage(img, -dw / 2, -dh / 2, dw, dh);
         }
         if (flip) c.restore();
       } catch {
@@ -1537,14 +1545,21 @@ function drawImageItem(
         // existing try/catch so a race between the check and the draw call
         // can never crash the render/animation loop.
       }
-      drawAdjustmentOverlay(c, w / 2, h / 2, adjustment);
-      drawMotionOverlay(c, w / 2, h / 2, adjustment);
+      drawAdjustmentOverlay(c, dw / 2, dh / 2, adjustment);
+      drawMotionOverlay(c, dw / 2, dh / 2, adjustment);
     },
     effective,
     centerX,
     centerY,
     adjustment,
-    { halfWidthPx: w / 2, halfHeightPx: h / 2, extraFilter: colorGradeToFilter(item.colorGrade) || undefined },
+    {
+      halfWidthPx: dw / 2,
+      halfHeightPx: dh / 2,
+      extraFilter:
+        [colorGradeToFilter(item.colorGrade) || '', backdropBlurPx > 0 ? `blur(${backdropBlurPx.toFixed(1)}px)` : '']
+          .filter(Boolean)
+          .join(' ') || undefined,
+    },
   );
 }
 
@@ -1839,12 +1854,16 @@ function drawCaptionItem(
   // centers the block; top pins the first line under the top safe
   // area.
   const anchor = item.anchorY ?? 'bottom';
+  // R51: a cue may carry its own anchor pin (fraction of canvas
+  // height) — the promo converter derives it from the artwork's
+  // letterbox band so the block lives in the clear band instead of
+  // over the art. Absent = the zone's safe-area default.
   let lastLineCenterY =
     anchor === 'middle'
       ? canvasHeight * 0.5 + ((lines.length - 1) * lineHeight) / 2
       : anchor === 'top'
-        ? canvasHeight * CAPTION_SAFE_AREA_TOP_FRACTION + (lines.length - 1) * lineHeight
-        : canvasHeight * CAPTION_SAFE_AREA_BOTTOM_FRACTION;
+        ? canvasHeight * (item.anchorFraction ?? CAPTION_SAFE_AREA_TOP_FRACTION) + (lines.length - 1) * lineHeight
+        : canvasHeight * (item.anchorFraction ?? CAPTION_SAFE_AREA_BOTTOM_FRACTION);
   let firstLineCenterY = lastLineCenterY - (lines.length - 1) * lineHeight;
 
   // R22 occupancy guard: this cue claims its rendered block

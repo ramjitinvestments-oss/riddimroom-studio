@@ -526,6 +526,16 @@ export interface ImageTimelineItem extends TimelineItemBase, Transform, FramingS
    */
   colorGrade?: ColorGradeSettings;
   /**
+   * R51 — backdrop fill: this item is a dimmed copy of the artwork
+   * filling the stage BEHIND the hero (stage backdrop, parallax
+   * backdrop, promo card-phase backdrop). The compositor draws it
+   * blurred + overscanned so none of the artwork's own text stays
+   * legible in the fill — a sharp dimmed copy echoes the flyer's
+   * printed lines (its ticket line appeared twice in one frame).
+   * Absent = sharp, exactly the pre-R51 behaviour.
+   */
+  backdropBlur?: boolean;
+  /**
    * Source crop window (percentages of the source's own dimensions —
    * same `CropSettings` shape video items carry). Consumed by the shared
    * compositor in preview + export: only the window is drawn, and the
@@ -579,6 +589,16 @@ export interface CaptionTimelineItem extends TimelineItemBase {
   sizeScale?: number;
   /** R19 placement zone. Absent = 'bottom' (the safe-area anchor). */
   anchorY?: 'bottom' | 'middle' | 'top';
+  /**
+   * R51 — per-cue anchor pin as a fraction of canvas height,
+   * overriding the zone's global safe-area fraction. For 'top' it
+   * pins the FIRST line's centre; for 'bottom' the LAST line's
+   * centre. The promo converter sets it from the artwork's letterbox
+   * band so a cue sits inside the clear band above/below the art
+   * instead of climbing over the flyer's own printed lines.
+   * Absent = the zone's safe-area default (pre-R51 behaviour).
+   */
+  anchorFraction?: number;
   /**
    * R42 Phase C — caption-motion override (see lib/captions/motion.ts):
    * a kind forces that entrance, 'off' renders the old hard cut, and

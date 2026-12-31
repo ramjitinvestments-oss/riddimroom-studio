@@ -160,7 +160,10 @@ export function applyCameraTour(project: Project, result: ReadoutResult): Projec
         item.mediaAssetId === hero.item.mediaAssetId &&
         backdropStops.length > 0
       ) {
-        return { ...item, motion: { type: 'word-tour' as const, tourStops: backdropStops } };
+        // R51: the parallax backdrop is a fill, not a picture — flag
+        // it so the compositor blurs it and the artwork's printed
+        // lines can't echo legibly behind the hero.
+        return { ...item, backdropBlur: true, motion: { type: 'word-tour' as const, tourStops: backdropStops } };
       }
       return item;
     }),
@@ -211,6 +214,9 @@ export function applyStageBackdrop(project: Project): Project {
     id: generateTimelineId('item'),
     scale: coverWidthPx / (project.canvasWidth * 0.25),
     opacity: 0.32,
+    // R51: blurred fill — the cover copy reaches every edge, but its
+    // text must never read as a second, dimmer printing of the art.
+    backdropBlur: true,
     zIndex: (hero.item.zIndex || 1) - 1,
     motion: { type: 'slow-zoom-in', intensity: 0.7 },
     animation: undefined,

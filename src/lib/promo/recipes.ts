@@ -131,8 +131,14 @@ function artRect(project: Project, asset: MediaAsset, fit: 'fit' | 'fill' = 'fit
   }
   let widthPx = W;
   let heightPx = widthPx * a;
-  if (heightPx > H) {
-    heightPx = H;
+  // R51: 'fit' is the text-safe mode — compose the art inside the
+  // middle band of the frame (at most ~76% of its height) so real
+  // letterbox bands remain above and below it on every format.
+  // The promo's added words live in those bands, never on top of
+  // the artwork's own printed text.
+  const maxHeightPx = H * 0.76;
+  if (heightPx > maxHeightPx) {
+    heightPx = maxHeightPx;
     widthPx = heightPx / a;
   }
   return rectFor(project, asset, widthPx, W / 2, H / 2);
@@ -173,35 +179,79 @@ function withAssets(project: Project, assets: MediaAsset[]): Project {
   return next;
 }
 
-function addHookTexts(project: Project, texts: PromoTexts, accent: string, until: number): Project {
+/**
+ * R51 — the letterbox band a rect leaves clear, as fractions of
+ * canvas height: the art occupies [top, bottom]; added words live
+ * in [0, top] and [bottom, 1], never over the art itself.
+ */
+export interface ArtBand {
+  top: number;
+  bottom: number;
+}
+
+export function bandOf(project: Project, rect: Rect): ArtBand {
+  const H = project.canvasHeight;
+  const topPx = (rect.cy / 100) * H - rect.heightPx / 2;
+  return { top: topPx / H, bottom: (topPx + rect.heightPx) / H };
+}
+
+/** A band only counts when it can actually hold a line of type. */
+function usableTopBand(band?: ArtBand): ArtBand | undefined {
+  return band && band.top >= 0.06 ? band : undefined;
+}
+function usableBottomBand(band?: ArtBand): ArtBand | undefined {
+  return band && 1 - band.bottom >= 0.06 ? band : undefined;
+}
+
+function addHookTexts(project: Project, texts: PromoTexts, accent: string, until: number, band?: ArtBand): Project {
   let next = project;
+  const top = usableTopBand(band);
+  const H = project.canvasHeight;
+  const both = !!(texts.hook1 && texts.hook2);
+  // R51: with a known art band, the hooks sit inside the clear top
+  // letterbox band, sized to fit it — the old fixed y=16.5% line
+  // landed inside the art on any flyer taller than the frame's top
+  // sixth. Without a band (full-bleed staging) the legacy spots stay.
+  const font = top ? Math.max(38, Math.min(92, (top.top * H) / (both ? 2.6 : 1.5))) : 92;
   if (texts.hook1) {
     next = addTextItem(next, {
       text: texts.hook1, atTime: 0.25, durationSeconds: Math.min(1.9, Math.max(0.8, until)),
-      role: 'title', fontSize: 92, color: '#ffffff', position: { x: 50, y: 9 }, font: texts.font,
+      role: 'title', fontSize: font, color: '#ffffff',
+      position: { x: 50, y: top ? top.top * (both ? 40 : 50) : 9 }, font: texts.font,
     });
   }
   if (texts.hook2) {
     next = addTextItem(next, {
       text: texts.hook2, atTime: 0.85, durationSeconds: Math.min(1.9, Math.max(0.8, until)),
-      role: 'title', fontSize: 92, color: accent, position: { x: 50, y: 16.5 }, font: texts.font,
+      role: 'title', fontSize: font, color: accent,
+      position: { x: 50, y: top ? top.top * 76 : 16.5 }, font: texts.font,
     });
   }
   return next;
 }
 
-function addCtaTexts(project: Project, texts: PromoTexts, accent: string, from: number, duration: number): Project {
+function addCtaTexts(project: Project, texts: PromoTexts, accent: string, from: number, duration: number, band?: ArtBand): Project {
   let next = project;
+  const bottom = usableBottomBand(band);
+  const H = project.canvasHeight;
+  const bandPx = bottom ? (1 - bottom.bottom) * H : 0;
+  // R51: CTA + sub live in the clear bottom letterbox band when one
+  // exists — the old fixed y=83% CTA sat inside the art band of any
+  // fit flyer, directly over its printed ticket line.
+  const ctaFont = bottom ? Math.max(36, Math.min(72, bandPx / 1.6)) : 72;
+  const subFont = bottom ? Math.max(32, Math.min(44, bandPx / 2.2)) : 44;
   if (texts.cta) {
     next = addTextItem(next, {
       text: texts.cta, atTime: from, durationSeconds: Math.max(0.5, duration - from),
-      role: 'title', fontSize: 72, color: '#ffffff', position: { x: 50, y: 83 }, font: texts.font,
+      role: 'title', fontSize: ctaFont, color: '#ffffff',
+      position: { x: 50, y: bottom ? (bottom.bottom + (1 - bottom.bottom) * 0.34) * 100 : 83 }, font: texts.font,
     });
   }
   if (texts.sub) {
     next = addTextItem(next, {
       text: texts.sub, atTime: from + 0.55, durationSeconds: Math.max(0.5, duration - from - 0.55),
-      role: 'overlay', fontSize: 44, color: accent, position: { x: 50, y: 89.5 }, font: texts.font,
+      role: 'overlay', fontSize: subFont, color: accent,
+      position: { x: 50, y: bottom ? (bottom.bottom + (1 - bottom.bottom) * 0.72) * 100 : 89.5 }, font: texts.font,
     });
   }
   return next;
@@ -261,21 +311,27 @@ export function buildKineticProject(
   const H = next.canvasHeight;
   const topPx = rect.cy * (H / 100) - rect.heightPx / 2;
 
-  next = addItem(next, imageItem(next, trackId, art, { ...rect, scale: rect.scale * 1.15 }, {
-    startTime: 0, endTime: D, zIndex: 1, opacity: 0.35,
-    motion: { type: 'vignette', intensity: 1 }, colorGrade: skin.grade,
+  const buildEnd = D * 0.6;
+  // R51 OPEN BRIGHT: the plate IS the picture — the full art at
+  // full brightness from frame 0 (it used to sit at 0.35 opacity
+  // under slices that only started landing at 1s, so the film
+  // opened on a dimmed ghost of the flyer for its first ~2s).
+  // The build now reads as the slices settling onto the complete
+  // picture. The plate hands over at buildEnd; the card phase gets
+  // its own blurred backdrop below.
+  next = addItem(next, imageItem(next, trackId, art, rect, {
+    startTime: 0, endTime: buildEnd, zIndex: 1, colorGrade: skin.grade,
   }));
 
-  const buildEnd = D * 0.6;
   const stagger = 0.32 / skin.energy;
   const sliceDeck = dealTreatments(slices.length);
   slices.forEach((slice, i) => {
     const bandCenterYPx = topPx + ((slice.band.y0 + slice.band.y1) / 2) * rect.heightPx;
     const bandRect = rectFor(next, slice.asset, rect.widthPx, W / 2, bandCenterYPx);
     next = addItem(next, imageItem(next, trackId, slice.asset, bandRect, {
-      startTime: 1.0 + i * stagger, endTime: buildEnd, zIndex: 10 + i,
+      startTime: i * stagger, endTime: buildEnd, zIndex: 10 + i,
       animation: { entrance: sliceDeck[i].entrance, intensity: skin.energy },
-      fade: { fadeInDuration: 0.12, fadeOutDuration: 0 }, colorGrade: skin.grade,
+      colorGrade: skin.grade,
     }));
   });
 
@@ -291,15 +347,25 @@ export function buildKineticProject(
     next = withAssets(next, extras);
     next = addPhotoCuts(next, trackId, extras, buildEnd, cardStart, skin, 45);
   }
+  // R51: the card phase sits on a BLURRED cover fill of the art
+  // (backdropBlur) — the old sharp plate stayed on behind the card
+  // and its footer lines echoed the card's own, printing the
+  // flyer's ticket line twice in one frame.
+  const backdropRect = artRect(next, art, 'fill');
+  next = addItem(next, imageItem(next, trackId, art, backdropRect, {
+    startTime: cardStart, endTime: D, zIndex: 1, opacity: 0.35, backdropBlur: true,
+    motion: { type: 'slow-zoom-in', intensity: 0.7 }, colorGrade: skin.grade,
+  }));
+
   const cardRect = clampRectHeight(next, art, rectFor(next, art, W * 0.8, W / 2, H * 0.42), H * 0.8);
   next = addItem(next, imageItem(next, trackId, art, cardRect, {
     startTime: cardStart, endTime: D, zIndex: 50,
-    fade: { fadeInDuration: 0.3, fadeOutDuration: 0 }, colorGrade: skin.grade,
+    colorGrade: skin.grade,
     endTransform: { position: { x: cardRect.cx, y: cardRect.cy }, scale: cardRect.scale * 1.03, opacity: 1, eased: true },
   }));
 
-  next = addHookTexts(next, texts, skin.accent, D * 0.2);
-  next = addCtaTexts(next, texts, skin.accent, cardStart + 0.15, D);
+  next = addHookTexts(next, texts, skin.accent, D * 0.2, bandOf(next, rect));
+  next = addCtaTexts(next, texts, skin.accent, cardStart + 0.15, D, bandOf(next, cardRect));
   return next;
 }
 
@@ -353,16 +419,19 @@ export function buildLogoProject(
     cursorY += x.heightPx + gapPx;
     const rect = rectFor(next, x.strip.asset, x.widthPx, W / 2, centerY);
     rects.push(rect);
+    // R51 OPEN BRIGHT: the lockup starts building at frame 0 — the
+    // first strip used to wait 0.5s on a black stage and fade in.
+    // The pop entrance (a scale settle) is the opening motion now.
     next = addItem(next, imageItem(next, trackId, x.strip.asset, rect, {
-      startTime: 0.5 + i * stagger, endTime: D, zIndex: 10 + i,
+      startTime: i * stagger, endTime: D, zIndex: 10 + i,
       animation: { entrance: 'pop', intensity: skin.energy },
-      fade: { fadeInDuration: 0.2, fadeOutDuration: 0 }, colorGrade: skin.grade,
+      colorGrade: skin.grade,
     }));
   });
 
   const sheenRect = rects[widest];
   if (sheenRect) {
-    const sheenStart = 0.5 + sized.length * stagger + 0.3;
+    const sheenStart = sized.length * stagger + 0.3;
     next = addItem(next, imageItem(next, trackId, sized[widest].strip.asset, sheenRect, {
       startTime: sheenStart, endTime: Math.min(D, sheenStart + 1.6), zIndex: 40,
       motion: { type: 'light-sweep', intensity: 1 }, colorGrade: skin.grade,
@@ -371,7 +440,7 @@ export function buildLogoProject(
 
   next = addHookTexts(next, { hook1: texts.hook1 }, skin.accent, D * 0.2);
   if (texts.cta) {
-    const ctaAt = 0.5 + sized.length * stagger + 0.9;
+    const ctaAt = sized.length * stagger + 0.9;
     next = addTextItem(next, {
       text: texts.cta, atTime: ctaAt, durationSeconds: Math.max(1, D - ctaAt),
       role: 'overlay', fontSize: 46, color: skin.accent,
@@ -419,8 +488,8 @@ export function buildSlamProject(
     fade: { fadeInDuration: 0.25, fadeOutDuration: 0 }, colorGrade: skin.grade,
   }));
 
-  next = addHookTexts(next, texts, skin.accent, D * 0.2);
-  next = addCtaTexts(next, texts, skin.accent, split + 0.2, D);
+  next = addHookTexts(next, texts, skin.accent, D * 0.2, bandOf(next, cover));
+  next = addCtaTexts(next, texts, skin.accent, split + 0.2, D, bandOf(next, cover));
   return next;
 }
 
@@ -465,7 +534,7 @@ export function buildCountdownProject(
       role: 'title', fontSize: 96, color: '#ffffff', position: { x: 50, y: 30 }, font: texts.font,
     });
   }
-  next = addCtaTexts(next, texts, skin.accent, countEnd + 0.3, D);
+  next = addCtaTexts(next, texts, skin.accent, countEnd + 0.3, D, bandOf(next, rect));
   return next;
 }
 
@@ -488,7 +557,9 @@ export function buildNewsflashProject(
   const rect = clampRectHeight(next, art, rectFor(next, art, W * 0.86, W / 2, H * 0.42), H * 0.8);
 
   next = addItem(next, imageItem(next, trackId, art, rect, {
-    startTime: 0.2, endTime: D, zIndex: 10,
+    // R51 OPEN BRIGHT: the stage art is on stage from frame 0
+    // (was 0.2s of black first); the glitch entrance is the motion.
+    startTime: 0, endTime: D, zIndex: 10,
     animation: { entrance: 'glitch', intensity: skin.energy },
     motion: { type: 'light-sweep', intensity: 0.8 }, colorGrade: skin.grade,
   }));
@@ -504,7 +575,7 @@ export function buildNewsflashProject(
       role: 'title', fontSize: 58, color: skin.accent, position: { x: 50, y: 74 },
     });
   }
-  next = addCtaTexts(next, texts, skin.accent, 1.2, D);
+  next = addCtaTexts(next, texts, skin.accent, 1.2, D, bandOf(next, rect));
   return next;
 }
 
@@ -562,7 +633,7 @@ export function buildLineupProject(
     startTime: finaleAt, endTime: D, zIndex: 60,
     fade: { fadeInDuration: 0.25, fadeOutDuration: 0 }, colorGrade: skin.grade,
   }));
-  next = addCtaTexts(next, texts, skin.accent, finaleAt + 0.15, D);
+  next = addCtaTexts(next, texts, skin.accent, finaleAt + 0.15, D, bandOf(next, card));
   return next;
 }
 
@@ -586,12 +657,14 @@ export function buildVersusProject(
   const rectA = clampRectHeight(next, a, rectFor(next, a, W * 0.44, W * 0.26, H * 0.42), H * 0.72);
   const rectB = clampRectHeight(next, b, rectFor(next, b, W * 0.44, W * 0.74, H * 0.42), H * 0.72);
 
+  // R51 OPEN BRIGHT: both cards start sliding at frame 0 (was a
+  // 0.3s black stage first); the slide IS the opening motion.
   next = addItem(next, imageItem(next, trackId, a, rectA, {
-    startTime: 0.3, endTime: D, zIndex: 10,
+    startTime: 0, endTime: D, zIndex: 10,
     animation: { entrance: 'slide-left', intensity: skin.energy }, colorGrade: skin.grade,
   }));
   next = addItem(next, imageItem(next, trackId, b, rectB, {
-    startTime: 0.3, endTime: D, zIndex: 11,
+    startTime: 0, endTime: D, zIndex: 11,
     animation: { entrance: 'slide-right', intensity: skin.energy }, colorGrade: skin.grade,
   }));
   next = addTextItem(next, {
@@ -604,7 +677,7 @@ export function buildVersusProject(
       role: 'title', fontSize: 80, color: '#ffffff', position: { x: 50, y: 10 },
     });
   }
-  next = addCtaTexts(next, texts, skin.accent, D * 0.55, D);
+  next = addCtaTexts(next, texts, skin.accent, D * 0.55, D, bandOf(next, rectA));
   return next;
 }
 
@@ -629,17 +702,19 @@ export function buildStackProject(
   const stackDeck = dealTreatments(arts.length);
   arts.forEach((art, i) => {
     const rect = clampRectHeight(next, art, rectFor(next, art, W * 0.62, W / 2, H * 0.44), H * 0.78);
+    // R51 OPEN BRIGHT: the fan starts at frame 0 with no fade from
+    // black (was 0.4s of empty stage + a 0.15s fade-in per card).
     next = addItem(next, imageItem(next, trackId, art, rect, {
-      startTime: 0.4 + i * (0.5 / skin.energy), endTime: D, zIndex: 10 + i,
+      startTime: i * (0.5 / skin.energy), endTime: D, zIndex: 10 + i,
       rotation: rotations[i % rotations.length],
       animation: { entrance: stackDeck[i].entrance, intensity: skin.energy },
-      fade: { fadeInDuration: 0.15, fadeOutDuration: 0 }, colorGrade: skin.grade,
+      colorGrade: skin.grade,
     }));
   });
 
   const top = arts[arts.length - 1];
   const topRect = clampRectHeight(next, top, rectFor(next, top, W * 0.62, W / 2, H * 0.44), H * 0.78);
-  const shineAt = 0.4 + arts.length * (0.5 / skin.energy) + 0.3;
+  const shineAt = arts.length * (0.5 / skin.energy) + 0.3;
   next = addItem(next, imageItem(next, trackId, top, topRect, {
     startTime: shineAt, endTime: Math.min(D, shineAt + 1.6), zIndex: 40,
     rotation: rotations[(arts.length - 1) % rotations.length],
@@ -647,7 +722,7 @@ export function buildStackProject(
   }));
 
   next = addHookTexts(next, texts, skin.accent, D * 0.2);
-  next = addCtaTexts(next, texts, skin.accent, shineAt + 0.4, D);
+  next = addCtaTexts(next, texts, skin.accent, shineAt + 0.4, D, bandOf(next, topRect));
   return next;
 }
 

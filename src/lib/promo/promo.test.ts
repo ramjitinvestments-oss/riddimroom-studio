@@ -73,8 +73,8 @@ describe('promo recipe builders', () => {
     }, { duration: 12 });
     expect(validateProject(project).valid).toBe(true);
     const images = project.items.filter((i) => i.type === 'image');
-    // ambient + 5 bands + shine + CTA card
-    expect(images.length).toBe(8);
+    // R51: plate + 5 bands + shine + blurred card-phase backdrop + CTA card
+    expect(images.length).toBe(9);
     const texts = project.items.filter((i) => i.type === 'text');
     expect(texts.length).toBe(2);
     // bands land in order
@@ -94,7 +94,8 @@ describe('promo recipe builders', () => {
     const images = project.items.filter((i) => i.type === 'image');
     expect(images.length).toBe(4); // 3 strips + sheen pass
     const starts = images.map((i) => i.startTime).sort((a, b) => a - b);
-    expect(starts[0]).toBe(0.5);
+    // R51 OPEN BRIGHT: the lockup starts at frame 0 (was 0.5s of black stage).
+    expect(starts[0]).toBe(0);
   });
 
   it('slam build produces a valid two-phase project', () => {
@@ -242,5 +243,89 @@ describe('format fit (R15)', () => {
     const w = card.scale * 1080 * 0.25;
     const h = (w * 1920) / 1080;
     expect(h).toBeLessThanOrEqual(1080 * 0.8 + 0.5);
+  });
+});
+
+describe('R51 design round — open bright, clear bands, blurred fills', () => {
+  const smoresTexts = {
+    hook1: "S'MORES", hook2: '& SOCA',
+    sub: 'SUNDAY JANUARY 3RD · PALMS ROYAL', cta: 'TICKETS: SMORESANDSOCA.EVENTBRITE.COM',
+  };
+  const smoresSlices = () =>
+    tilingBands(5).map((band, i) => ({
+      asset: fakeAsset(`sb${i}`, 1136, Math.round(1408 * (band.y1 - band.y0))), band,
+    }));
+
+  it('kinetic opens on the full-brightness picture: plate at full opacity from frame 0, slices land from 0', () => {
+    const art = fakeAsset('smores', 1136, 1408);
+    const p = buildKineticProject(createDefaultProject('u', 'K'), art, smoresSlices(), smoresTexts, { duration: 15 });
+    const images = p.items.filter((i) => i.type === 'image') as Array<{
+      zIndex: number; startTime: number; opacity?: number; fade?: { fadeInDuration: number }; backdropBlur?: boolean;
+    }>;
+    const plate = images.find((i) => i.zIndex === 1 && i.startTime === 0)!;
+    expect(plate).toBeTruthy();
+    expect(plate.opacity ?? 1).toBe(1);
+    expect(plate.fade?.fadeInDuration ?? 0).toBe(0);
+    const firstSlice = images.filter((i) => i.zIndex >= 10 && i.zIndex < 40).sort((a, b) => a.startTime - b.startTime)[0];
+    expect(firstSlice.startTime).toBe(0);
+    // The card phase sits on a blurred fill; the card itself stays sharp and unfaded.
+    const backdrop = images.find((i) => i.backdropBlur);
+    expect(backdrop).toBeTruthy();
+    expect(backdrop!.opacity ?? 1).toBeLessThan(0.9);
+    const card = images.find((i) => i.zIndex === 50)!;
+    expect(card.backdropBlur).toBeFalsy();
+    expect(card.fade?.fadeInDuration ?? 0).toBe(0);
+  });
+
+  it('every recipe has the picture on stage at frame 0 with no fade from black', () => {
+    const art = fakeAsset('a', 1080, 1400);
+    const slices = tilingBands(4).map((band, i) => ({ asset: fakeAsset(`s${i}`, 1080, 350), band }));
+    const built = [
+      buildKineticProject(createDefaultProject('u', 'k'), art, slices, smoresTexts, { duration: 12 }),
+      buildLogoProject(createDefaultProject('u', 'l'), slices, smoresTexts, { duration: 12 }),
+      buildSlamProject(createDefaultProject('u', 's'), art, smoresTexts, { duration: 12 }),
+      buildCountdownProject(createDefaultProject('u', 'c'), art, smoresTexts, { duration: 12 }),
+      buildNewsflashProject(createDefaultProject('u', 'n'), art, smoresTexts, { duration: 12 }),
+      buildLineupProject(createDefaultProject('u', 'li'), [{ asset: art, name: 'A' }, { asset: art, name: 'B' }], smoresTexts, { duration: 12 }),
+      buildVersusProject(createDefaultProject('u', 'v'), art, art, smoresTexts, { duration: 12 }),
+      buildStackProject(createDefaultProject('u', 'st'), [art, art], smoresTexts, { duration: 12 }),
+    ];
+    for (const p of built) {
+      const images = p.items.filter((i) => i.type === 'image') as Array<{
+        startTime: number; fade?: { fadeInDuration: number };
+      }>;
+      expect(Math.min(...images.map((i) => i.startTime))).toBe(0);
+      for (const img of images.filter((i) => i.startTime === 0)) {
+        expect(img.fade?.fadeInDuration ?? 0).toBe(0);
+      }
+    }
+  });
+
+  it('fit mode composes tall art inside the middle band so the bands stay clear for words', () => {
+    const tall = fakeAsset('tall', 1000, 3000);
+    const p = buildSlamProject(createDefaultProject('u', 'S'), tall, { hook1: 'X' }, { duration: 10 });
+    const hero = (p.items.filter((i) => i.type === 'image') as Array<{ scale: number }>)[0];
+    const h = hero.scale * p.canvasWidth * 0.25 * (3000 / 1000);
+    expect(h).toBeLessThanOrEqual(p.canvasHeight * 0.76 + 1);
+  });
+
+  it('kinetic staged words sit in the letterbox bands, not on the art', () => {
+    const art = fakeAsset('smores', 1136, 1408);
+    const p = buildKineticProject(createDefaultProject('u', 'K'), art, smoresSlices(), smoresTexts, { duration: 15 });
+    const W = p.canvasWidth;
+    const H = p.canvasHeight;
+    const artTopPct = ((H - (W * 1408) / 1136) / 2 / H) * 100; // fit art band top ≈ 15.1%
+    const cardHeightPx = W * 0.8 * (1408 / 1136);
+    const cardBottomPct = ((0.42 * H + cardHeightPx / 2) / H) * 100; // finale card bottom ≈ 69.9%
+    const texts = p.items.filter((i) => i.type === 'text') as Array<{
+      text: string; fontSize: number; position: { y: number };
+    }>;
+    const halfBoxPct = (fontSize: number) => ((fontSize * 1.18) / 2 / H) * 100;
+    for (const t of texts.filter((t) => t.text === "S'MORES" || t.text === '& SOCA')) {
+      expect(t.position.y + halfBoxPct(t.fontSize)).toBeLessThanOrEqual(artTopPct + 0.01);
+    }
+    for (const t of texts.filter((t) => t.text.startsWith('TICKETS') || t.text.startsWith('SUNDAY'))) {
+      expect(t.position.y - halfBoxPct(t.fontSize)).toBeGreaterThanOrEqual(cardBottomPct - 0.01);
+    }
   });
 });

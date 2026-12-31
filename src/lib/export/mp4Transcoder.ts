@@ -188,6 +188,60 @@ async function getFFmpeg(): Promise<import('@ffmpeg/ffmpeg').FFmpeg> {
  * file — not a WASM or browser issue — and resolved by forcing the real
  * output frame rate).
  */
+/**
+ * The video filter chain for the MP4 transcode — the single source for
+ * the output's pixel format AND colour range (there is deliberately no
+ * separate `-pix_fmt` / `-color_range` directive to drift against it).
+ *
+ * The recorded WebM is FULL range (pc): canvas capture carries JPEG-range
+ * metadata, and libx264 otherwise preserves that range, tagging the MP4
+ * `yuvj420p` — full-range files render washed-out / mis-toned in players
+ * that assume the limited-range delivery standard. The house delivery
+ * standard is limited-range `yuv420p`, so:
+ *
+ *  - `scale=in_range=pc:out_range=tv` performs the actual pc→tv range
+ *    conversion (a tag-only fix would crush the picture instead);
+ *  - `format=yuv420p` is the pixel format (the broadly-compatible one —
+ *    plays in Safari/QuickTime/most phones, not just Chromium);
+ *  - `setparams=range=limited:…bt709` stamps the limited range and the
+ *    bt709 colour description onto the frames. This last step is NOT
+ *    redundant: verified against the shipped ffmpeg-core (0.12.10) and
+ *    desktop ffmpeg, `scale` + `-color_range tv` alone yields
+ *    `pix_fmt=yuv420p` with `color_range=unknown` when probed — the mp4
+ *    only reports `color_range=tv` once the bt709 colour description is
+ *    stamped alongside the limited range.
+ */
+export const MP4_VIDEO_FILTER =
+  'scale=in_range=pc:out_range=tv,format=yuv420p,' +
+  'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709';
+
+/**
+ * The exact ffmpeg argument list for one transcode. Exported as a seam
+ * so the delivery-critical arguments (frame rate, codec, colour range,
+ * faststart) are pinned by unit tests — the exec itself needs the WASM
+ * engine in a browser and cannot run under vitest.
+ */
+export function buildMp4TranscodeArgs(
+  inputName: string,
+  outputName: string,
+  fps: number,
+  crf: number,
+  audioBitrateKbps: number,
+): string[] {
+  return [
+    '-i', inputName,
+    '-r', String(fps),
+    '-c:v', 'libx264',
+    '-preset', 'fast',
+    '-crf', String(crf),
+    '-vf', MP4_VIDEO_FILTER,
+    '-c:a', 'aac',
+    '-b:a', `${audioBitrateKbps}k`,
+    '-movflags', '+faststart',
+    outputName,
+  ];
+}
+
 export interface TranscodeQualityOptions {
   /** libx264 CRF (lower = higher quality). Defaults to 20 — the value hardcoded before the export quality picker existed. */
   crf?: number;
@@ -225,9 +279,9 @@ export async function transcodeWebmToMp4(
     await ffmpeg.writeFile(inputName, await fetchFile(webmBlob));
 
     // -r <fps>: see the frame-rate note above — this is the fix for the hang.
-    // -c:v libx264 + -pix_fmt yuv420p: the broadly-compatible MP4 video
-    // codec/pixel-format combination (yuv420p specifically so the file
-    // plays in Safari/QuickTime/most phones, not just Chromium).
+    // -c:v libx264: the broadly-compatible MP4 video codec. The pixel
+    // format and colour range come from MP4_VIDEO_FILTER (see its doc:
+    // limited-range yuv420p, not the source WebM's full-range yuvj420p).
     // -c:a aac: MP4-compatible audio codec (source is Opus, not valid in MP4).
     // -movflags +faststart: moves the moov atom to the front so the file is
     // seekable/streamable immediately rather than only after a full download.
@@ -240,18 +294,7 @@ export async function transcodeWebmToMp4(
     // and the caller gets an honest "stalled" error instead of an
     // export that sits at one percentage forever.
     lastProgressAt = Date.now();
-    const execPromise = ffmpeg.exec([
-      '-i', inputName,
-      '-r', String(fps),
-      '-c:v', 'libx264',
-      '-preset', 'fast',
-      '-crf', String(crf),
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
-      '-b:a', `${audioBitrateKbps}k`,
-      '-movflags', '+faststart',
-      outputName,
-    ]);
+    const execPromise = ffmpeg.exec(buildMp4TranscodeArgs(inputName, outputName, fps, crf, audioBitrateKbps));
     let watchdogTimer: ReturnType<typeof setInterval> | null = null;
     let stalled = false;
     const stallPromise = new Promise<never>((_resolve, reject) => {

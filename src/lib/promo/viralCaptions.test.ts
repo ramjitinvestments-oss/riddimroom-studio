@@ -207,3 +207,54 @@ describe('R50 sweep — every recipe × every offered length validates after cap
     }
   }
 });
+
+describe('R51 caption placement — converted cues live in the letterbox bands', () => {
+  it("kinetic S'mores: hooks pin to the top band; sub/CTA pin below the finale card", () => {
+    const art = sweepAsset('smores', 1136, 1408);
+    const slices = tilingBands(5).map((band, i) => ({
+      asset: sweepAsset(`sb${i}`, 1136, Math.max(40, Math.round(1408 * (band.y1 - band.y0)))), band,
+    }));
+    const texts = {
+      hook1: "S'MORES", hook2: '& SOCA',
+      sub: 'SUNDAY JANUARY 3RD · PALMS ROYAL', cta: 'TICKETS: SMORESANDSOCA.EVENTBRITE.COM',
+    };
+    let project = buildKineticProject(
+      createDefaultProject('u1', 'V', 1080, 1920, { watermarkEnabled: false }),
+      art, slices, texts, { duration: 15 },
+    );
+    project = applyStageBackdrop(project);
+    project = applyHomecoming(project);
+    project = enforceTextLayout(project);
+    const out = convertPromoTextToCaptions(
+      project,
+      [texts.hook1, texts.hook2, texts.sub, texts.cta],
+      [],
+    );
+    const caps = out.items.filter((i) => i.type === 'caption') as Array<{
+      words: Array<{ text: string }>; anchorY?: string; anchorFraction?: number;
+    }>;
+    expect(caps.length).toBe(4);
+    const byText = (t: string) => caps.find((c) => c.words.map((w) => w.text).join(' ').includes(t))!;
+    const H = 1920;
+    const artTopPx = (H - (1080 * 1408) / 1136) / 2; // ≈ 290px — the fit art starts here
+    const cardBottomPx = 0.42 * H + (1080 * 0.8 * (1408 / 1136)) / 2; // ≈ 1342px — the finale card ends here
+
+    const hook = byText("S'MORES");
+    expect(hook.anchorY).toBe('top');
+    expect(hook.anchorFraction).toBeDefined();
+    expect(hook.anchorFraction! * H).toBeLessThan(artTopPx);
+    expect(byText('SOCA').anchorY).toBe('top');
+
+    const sub = byText('SUNDAY');
+    expect(sub.anchorY).toBe('bottom');
+    const subPin = sub.anchorFraction! * H;
+    expect(subPin).toBeGreaterThan(cardBottomPx);
+    // Two-line reach at the viral style's 88px face: the block's top
+    // edge still lands below the card, clear of its printed footer.
+    expect(subPin - (2 - 1) * 88 * 1.28 - 88 * 0.7).toBeGreaterThan(cardBottomPx);
+
+    const cta = byText('TICKETS');
+    expect(cta.anchorY).toBe('bottom');
+    expect(cta.anchorFraction! * H).toBeGreaterThan(cardBottomPx);
+  });
+});

@@ -1,5 +1,6 @@
 import { addItem, generateTimelineId, getTracksByType } from '../timeline/utils';
 import { serializeCaptionWindows } from '../captions/timing';
+import { getCaptionStyle, resolveCaptionFontPx } from '../captions/styles';
 import type { CaptionTimelineItem, CaptionWordTiming, Project, TextTimelineItem } from '../../types/timeline';
 
 /**
@@ -72,6 +73,119 @@ export function wordTimingsForLine(text: string, duration: number, beatsInWindow
   }));
 }
 
+interface ArtBandPx {
+  top: number;
+  bottom: number;
+}
+
+const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+/**
+ * R51 — the artwork band (px) in force during a cue's window: the
+ * largest full-strength image item active then (the assembled art
+ * in the build phase, the card in the finale). Blurred backdrop
+ * fills never count — they are not the picture. Falls back to the
+ * largest image item of any strength (a dimmed stage, e.g.
+ * Countdown's) when nothing full-strength is active.
+ */
+function artBandForWindow(project: Project, start: number, end: number): ArtBandPx | null {
+  const W = project.canvasWidth;
+  const H = project.canvasHeight;
+  let best: { area: number; top: number; bottom: number } | null = null;
+  let bestAny: { area: number; top: number; bottom: number } | null = null;
+  for (const it of project.items) {
+    if (it.type !== 'image' || it.backdropBlur) continue;
+    if (it.startTime >= end || it.endTime <= start) continue;
+    const asset = project.mediaAssets[it.mediaAssetId];
+    if (!asset || !asset.width || !asset.height) continue;
+    const w = (it.scale || 1) * W * 0.25;
+    const h = (w * asset.height) / asset.width;
+    const cy = ((it.position?.y ?? 50) / 100) * H;
+    const cand = { area: w * h, top: cy - h / 2, bottom: cy + h / 2 };
+    if (!bestAny || cand.area > bestAny.area) bestAny = cand;
+    if ((it.opacity ?? 1) >= 0.9 && (!best || cand.area > best.area)) best = cand;
+  }
+  return best ?? bestAny;
+}
+
+/** Rough wrapped-line count at a given font size (average glyph
+    advance ≈ 0.52em for the caption faces) — used only to keep a
+    cue's block inside its letterbox band, never for layout. */
+function estimateCaptionLines(text: string, fontPx: number, canvasWidth: number): number {
+  const tokens = text
+    .trim()
+    .toUpperCase()
+    .split(/\s+/)
+    .filter((w) => /[A-Za-z0-9]/.test(w));
+  if (tokens.length === 0) return 1;
+  const maxW = canvasWidth * 0.86;
+  const charW = fontPx * 0.52;
+  const spaceW = fontPx * 0.3;
+  let lines = 1;
+  let cur = 0;
+  for (const w of tokens) {
+    const ww = Math.min(maxW, w.length * charW);
+    if (cur > 0 && cur + spaceW + ww > maxW) {
+      lines += 1;
+      cur = ww;
+    } else {
+      cur = cur === 0 ? ww : cur + spaceW + ww;
+    }
+  }
+  return Math.min(3, lines);
+}
+
+/**
+ * R51 — where a converted cue may sit. Before R51 the conversion
+ * dropped the recipe's staged position and every cue defaulted to
+ * the bottom safe-area anchor (0.82 of frame height), its block
+ * growing upward over the artwork — for a fit flyer that is
+ * exactly where the flyer prints its date, venue and ticket lines,
+ * so the captions doubled the printed words on top of them.
+ *
+ * Now the cue keeps its staged zone (top-staged lines stay top,
+ * bottom-staged stay bottom) and its anchor is pinned inside the
+ * clear letterbox band beside the artwork band in force during
+ * its window; when the estimated block would outgrow the band,
+ * the cue's size is trimmed toward the band (never below 55%).
+ */
+function promoCaptionPlacement(
+  project: Project,
+  item: TextTimelineItem,
+  win: { startTime: number; endTime: number },
+  styleId: string,
+  sizeScale: number,
+): { anchorY: 'top' | 'bottom'; anchorFraction?: number; sizeScale: number } {
+  const zone: 'top' | 'bottom' = (item.position?.y ?? 100) < 50 ? 'top' : 'bottom';
+  const band = artBandForWindow(project, win.startTime, win.endTime);
+  if (!band) return { anchorY: zone, sizeScale };
+  const H = project.canvasHeight;
+  const fontPx = resolveCaptionFontPx(getCaptionStyle(styleId), project.canvasWidth, sizeScale);
+  const estBlockPx = estimateCaptionLines(item.text, fontPx, project.canvasWidth) * fontPx * 1.28;
+  // The block's reach past its pinned line (all but ~0.58em of the
+  // block extends away from the anchor pin toward the art).
+  const reachPx = Math.max(1, estBlockPx - fontPx * 0.58);
+  let cueScale = sizeScale;
+  if (zone === 'top') {
+    const bandPx = band.top;
+    if (bandPx <= fontPx) return { anchorY: zone, sizeScale };
+    const pinPx = clampNum(bandPx * 0.45, fontPx * 0.8, Math.max(fontPx * 0.8, bandPx - fontPx * 0.45));
+    const roomPx = bandPx - pinPx;
+    if (reachPx > roomPx) cueScale = Math.max(sizeScale * 0.55, sizeScale * (roomPx / reachPx));
+    return { anchorY: 'top', anchorFraction: pinPx / H, sizeScale: cueScale };
+  }
+  const bandPx = H - band.bottom;
+  if (bandPx <= fontPx) return { anchorY: zone, sizeScale };
+  const pinPx = clampNum(
+    band.bottom + bandPx * 0.6,
+    band.bottom + fontPx * 0.45,
+    Math.max(band.bottom + fontPx * 0.45, H - fontPx * 0.8),
+  );
+  const roomPx = pinPx - band.bottom;
+  if (reachPx > roomPx) cueScale = Math.max(sizeScale * 0.55, sizeScale * (roomPx / reachPx));
+  return { anchorY: 'bottom', anchorFraction: pinPx / H, sizeScale: cueScale };
+}
+
 /**
  * Convert every recipe text item whose words are one of the promo
  * fields into a beat-timed caption item. Returns the project
@@ -112,6 +226,7 @@ export function convertPromoTextToCaptions(
     const beatsInWindow = beats
       .filter((b) => b >= win.startTime && b < win.endTime)
       .map((b) => b - win.startTime);
+    const placement = promoCaptionPlacement(project, item, win, styleId, sizeScale);
     const caption: CaptionTimelineItem = {
       id: generateTimelineId('item'),
       type: 'caption',
@@ -122,7 +237,9 @@ export function convertPromoTextToCaptions(
       visible: true,
       words: wordTimingsForLine(item.text, duration, beatsInWindow),
       captionStyleId: styleId,
-      sizeScale,
+      sizeScale: placement.sizeScale,
+      anchorY: placement.anchorY,
+      ...(placement.anchorFraction !== undefined ? { anchorFraction: placement.anchorFraction } : {}),
       source: 'manual',
       editable: true,
     };
