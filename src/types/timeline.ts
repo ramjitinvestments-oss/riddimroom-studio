@@ -606,6 +606,16 @@ export interface CaptionTimelineItem extends TimelineItemBase {
    * is not overridable — every cue fades out.
    */
   animation?: 'off' | 'fade' | 'pop' | 'rise' | 'slam' | 'stack' | 'pulse';
+  /**
+   * R55 — entrance duration override in seconds: when set, the
+   * cue's block entrance (see computeCaptionPhase) completes within
+   * this window instead of the motion kind's catalog duration. The
+   * promo converter sets it on finale cues (sub/CTA) under the
+   * caption readability law — a cue the viewer must READ may not
+   * spend its first stretch fading in. Absent = the kind's own
+   * entrance duration (pre-R55 behaviour everywhere else).
+   */
+  enterSeconds?: number;
   source: 'ai' | 'manual';
   /**
    * Always true in this data model — captions remain editable structured

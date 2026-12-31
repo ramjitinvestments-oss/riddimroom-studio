@@ -254,6 +254,41 @@ describe('R53 Kinetic Type v2 — slam / stack / pulse phases', () => {
   });
 });
 
+describe('R55 — the enterSeconds cap (readability law rule 4)', () => {
+  it('without a cap, a pulse cue is still fading in at 0.15s (the R54 defect)', () => {
+    // Pop's catalog entrance is 0.35s: at 0.15s the block is at ~81%.
+    expect(computeCaptionPhase('pulse', 0.15, 2.85, 3, 30).opacityMul).toBeLessThan(1);
+    expect(computeCaptionPhase('fade', 0.15, 2.85, 3, 30).opacityMul).toBeLessThan(1);
+  });
+
+  it('with the 0.15s cap the block is at full opacity by 0.15s, for every kind', () => {
+    for (const kind of ['fade', 'pop', 'rise', 'slam', 'stack', 'pulse'] as const) {
+      expect(computeCaptionPhase(kind, 0.15, 2.85, 3, 30, undefined, 0.15).opacityMul).toBe(1);
+      expect(computeCaptionPhase(kind, 0.3, 2.7, 3, 30, undefined, 0.15).opacityMul).toBe(1);
+    }
+  });
+
+  it('the cap does not touch the exit fade or the pulse heartbeat', () => {
+    // Exit still fades over the universal window.
+    expect(computeCaptionPhase('pulse', 2.9, 0, 3, 30, undefined, 0.15).opacityMul).toBe(0);
+    // The heartbeat still peaks at +6% once the last word has landed
+    // (it is scale-only emphasis AFTER full visibility).
+    const start = 1.2;
+    const peakT = start + CAPTION_PULSE_WINDOW_SECONDS * 0.125;
+    expect(computeCaptionPhase('pulse', peakT, 3 - peakT, 3, 30, start, 0.15).scaleMul).toBeCloseTo(1.06, 3);
+    expect(computeCaptionPhase('pulse', peakT, 3 - peakT, 3, 30, start, 0.15).opacityMul).toBe(1);
+  });
+
+  it('an item carrying enterSeconds renders it through drawFrame (no alpha op at 0.15s)', () => {
+    const capped = captionProject({ animation: 'pulse', enterSeconds: 0.15 });
+    const atCap = frameOps(capped, 0.15).filter((op) => op.startsWith('set globalAlpha'));
+    expect(atCap).toEqual([]);
+    const uncapped = captionProject({ animation: 'pulse' });
+    const atSame = frameOps(uncapped, 0.15).filter((op) => op.startsWith('set globalAlpha'));
+    expect(atSame.length).toBeGreaterThan(0);
+  });
+});
+
 describe('frame parity — preview drawFrame IS export drawFrame', () => {
   it('both export renderers call the shared drawFrame (the parity premise)', () => {
     const root = resolve(__dirname, '../../..');

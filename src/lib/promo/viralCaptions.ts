@@ -1,7 +1,7 @@
 import { addItem, generateTimelineId, getTracksByType } from '../timeline/utils';
-import { serializeCaptionWindows } from '../captions/timing';
+import { CAPTION_GAP_SECONDS, serializeCaptionWindows } from '../captions/timing';
 import { getCaptionStyle, resolveCaptionFontPx } from '../captions/styles';
-import type { CaptionTimelineItem, CaptionWordTiming, Project, TextTimelineItem } from '../../types/timeline';
+import type { CaptionTimelineItem, CaptionWordTiming, ImageTimelineItem, Project, TextTimelineItem } from '../../types/timeline';
 
 /**
  * Viral Words (R17) — the promo's kinetic lines become word-by-word
@@ -186,14 +186,324 @@ function promoCaptionPlacement(
   return { anchorY: 'bottom', anchorFraction: pinPx / H, sizeScale: cueScale };
 }
 
+/** R53 Kinetic Type v2 — the promo field a converted cue came from. */
+export type PromoFieldRole = 'hook' | 'sub' | 'cta';
+
+// ---------------------------------------------------------------------------
+// R55 — the caption readability law.
+//
+// Measured on the owner's phone export of the R54 build: the CTA
+// "TICKETS: SMORESANDSOCA.EVENTBRITE.COM" (37 chars — the longest
+// text in the film, and the one action the viewer must take) held a
+// 0.6s window, started 0.23s after the card snap hit, and its URL
+// word landed 0.577s into that window — visible at full strength
+// for a few frames. Nobody can read an address in the time it was
+// given. Root cause: caption windows were inherited from the beat
+// grid and the recipes' phase fractions; nothing in the system
+// priced READING TIME. Four rules now govern every converted cue,
+// applied as one pass over the serialized windows:
+//
+//  1. Reading-time floor — a cue holds at least
+//     max(1.4s, chars × 0.045s); any cue of 30+ chars holds at
+//     least 2.5s. Floors are met by extending into neighbouring
+//     quiet time, never by speeding anything up; when the remaining
+//     runtime cannot honour a floor, the cue starts earlier — the
+//     floor wins over the grid.
+//  2. CTA last, held to the end — the recipes stage the finale pair
+//     CTA-first; when a 'cta' cue immediately precedes a 'sub' cue
+//     they swap windows, so the sub/date line builds first and the
+//     CTA closes the film, ending at its final frame.
+//  3. Transition guard — no cue starts or ends within ±0.3s of a
+//     transition hit (the stage flash at openEnd, the lock flash,
+//     the card snap). The hit gets its own moment; the boundary
+//     shifts to the nearest legal edge.
+//  4. Finale entrances at full strength, fast — 'sub'/'cta' cues
+//     carry enterSeconds (0.15s), so the block reaches full opacity
+//     almost immediately instead of spending its opening fading in.
+// ---------------------------------------------------------------------------
+
+export const CAPTION_READ_MIN_SECONDS = 1.4;
+export const CAPTION_READ_PER_CHAR_SECONDS = 0.045;
+export const CAPTION_LONG_TEXT_CHARS = 30;
+export const CAPTION_LONG_TEXT_MIN_SECONDS = 2.5;
+export const CAPTION_TRANSITION_GUARD_SECONDS = 0.3;
+export const FINALE_CAPTION_ENTER_SECONDS = 0.15;
+
+/** Rule 1 — the least time a viewer needs with this text.
+    Character count is the staged text's own, spaces included. */
+export function captionReadingFloorSeconds(text: string): number {
+  const chars = text.trim().length;
+  let floor = Math.max(CAPTION_READ_MIN_SECONDS, chars * CAPTION_READ_PER_CHAR_SECONDS);
+  if (chars >= CAPTION_LONG_TEXT_CHARS) floor = Math.max(floor, CAPTION_LONG_TEXT_MIN_SECONDS);
+  return +floor.toFixed(3);
+}
+
+/**
+ * Rule 3's hits, derived from the built project: the start times
+ * of image items entering with a flash or a snap-zoom. In the promo
+ * path those are exactly Kinetic's stage flash (openEnd), its
+ * lock-plate flash and card snap, and Slam's phase-2 flash — the
+ * treatment deck never deals either entrance, so slices and photo
+ * cuts cannot false-fire.
+ */
+export function transitionHitTimes(project: Project): number[] {
+  const hits = new Set<number>();
+  for (const item of project.items) {
+    if (item.type !== 'image') continue;
+    const entrance = (item as ImageTimelineItem).animation?.entrance;
+    if (entrance === 'flash' || entrance === 'snap-zoom') hits.add(+item.startTime.toFixed(3));
+  }
+  return [...hits].sort((a, b) => a - b);
+}
+
+export interface CaptionCueMeta {
+  text: string;
+  role?: PromoFieldRole;
+}
+
+const GUARD = CAPTION_TRANSITION_GUARD_SECONDS;
+
+function inGuardZone(t: number, hits: number[]): boolean {
+  return hits.some((h) => t > h - GUARD && t < h + GUARD);
+}
+
+/** Smallest guard-legal time ≥ t (jumping from zone to zone). */
+function guardSnapLater(t: number, hits: number[]): number {
+  let v = t;
+  for (let i = 0; i <= hits.length; i++) {
+    const hit = hits.find((h) => v > h - GUARD && v < h + GUARD);
+    if (hit === undefined) break;
+    v = +(hit + GUARD).toFixed(3);
+  }
+  return v;
+}
+
+/** Largest guard-legal time ≤ t. */
+function guardSnapEarlier(t: number, hits: number[]): number {
+  let v = t;
+  for (let i = 0; i <= hits.length; i++) {
+    const hit = hits.find((h) => v > h - GUARD && v < h + GUARD);
+    if (hit === undefined) break;
+    v = +(hit - GUARD).toFixed(3);
+  }
+  return v;
+}
+
+interface ReadabilityCue {
+  idx: number;
+  text: string;
+  role?: PromoFieldRole;
+  start: number;
+  end: number;
+  /** The staged start of the window this cue currently owns
+      (post-flip) — the anchor placement reads. Kept separate from
+      the placed start because placement only ever pushes starts
+      later; the pull (rule 1's borrow) moves this anchor earlier
+      and placement then re-flows from it. */
+  stagedStart: number;
+  /** The duration of the window this cue currently owns (post-flip). */
+  stagedDur: number;
+  floor: number;
+}
+
+/**
+ * The readability pass (rules 1–3) over serialized caption windows.
+ * Pure and index-aligned with its input: windows go in staged,
+ * windows come out lawful — flipped finale pair, floors honoured,
+ * boundaries clear of the transition hits. See the R55 banner above
+ * for the rules; the allocator below meets floors by extending into
+ * quiet time (pushing successors), then by shrinking the tight
+ * suffix toward its floors, then by pulling starts earlier — never
+ * by shortening a cue below its floor to make room for another.
+ */
+export function applyCaptionReadability(
+  windows: Array<{ startTime: number; endTime: number }>,
+  metas: CaptionCueMeta[],
+  hits: number[],
+  totalDuration: number,
+): Array<{ startTime: number; endTime: number }> {
+  const n = windows.length;
+  if (n === 0) return [];
+  const gap = CAPTION_GAP_SECONDS;
+  const cues: ReadabilityCue[] = windows.map((w, idx) => ({
+    idx,
+    text: metas[idx]?.text ?? '',
+    role: metas[idx]?.role,
+    start: w.startTime,
+    end: Math.max(w.startTime + 0.1, w.endTime),
+    stagedStart: w.startTime,
+    stagedDur: Math.max(0.1, w.endTime - w.startTime),
+    floor: captionReadingFloorSeconds(metas[idx]?.text ?? ''),
+  }));
+  cues.sort((a, b) => a.start - b.start || a.idx - b.idx);
+  const lastRunsToEnd = cues[n - 1].end >= totalDuration - 1e-6;
+
+  // Rule 2 — the finale flip: a 'cta' cue immediately before a
+  // 'sub' cue hands it the earlier window; the CTA takes the
+  // closing window (which runs to the film's end).
+  for (let k = 0; k + 1 < n; k++) {
+    if (cues[k].role === 'cta' && cues[k + 1].role === 'sub') {
+      const a = cues[k];
+      const b = cues[k + 1];
+      [a.start, b.start] = [b.start, a.start];
+      [a.end, b.end] = [b.end, a.end];
+      [a.stagedStart, b.stagedStart] = [b.stagedStart, a.stagedStart];
+      [a.stagedDur, b.stagedDur] = [b.stagedDur, a.stagedDur];
+      cues.sort((x, y) => x.start - y.start || x.idx - y.idx);
+      break;
+    }
+  }
+
+  // Forward placement: each cue starts at its staged anchor or at
+  // the chain cursor, whichever is later; durations rise to the
+  // floors. Re-running it after a shrink or a pull re-flows the
+  // chain from the anchors.
+  const place = () => {
+    let cursor = -Infinity;
+    for (const c of cues) {
+      c.start = Math.max(c.stagedStart, cursor);
+      c.end = +(c.start + Math.max(c.stagedDur, c.floor)).toFixed(3);
+      cursor = c.end + gap;
+    }
+  };
+  place();
+
+  // Rule 1 overflow: the chain runs past the film's end. Shrink
+  // the tight suffix (the cues chained to the last cue) toward
+  // their floors first; then pull starts earlier, cue by cue,
+  // bounded by the previous cue's placed end — borrowing the quiet
+  // time before the finale rather than starving any cue.
+  let overflow = +(cues[n - 1].end - totalDuration).toFixed(3);
+  if (overflow > 0) {
+    let suffixStart = n - 1;
+    while (suffixStart > 0 && cues[suffixStart].start <= cues[suffixStart - 1].end + gap + 1e-6) {
+      suffixStart--;
+    }
+    for (let k = n - 1; k >= suffixStart && overflow > 0; k--) {
+      const give = Math.min(overflow, Math.max(0, cues[k].stagedDur - cues[k].floor));
+      if (give > 0) {
+        cues[k].stagedDur = +(cues[k].stagedDur - give).toFixed(3);
+        overflow = +(overflow - give).toFixed(3);
+      }
+    }
+    if (overflow > 0) {
+      place();
+      // Pull the suffix's first cue's anchor earlier into the quiet
+      // time before it (guard-snapped, so a pulled start never
+      // lands inside a hit's zone). When the previous cue's placed
+      // end bounds the pull, that cue's anchor is pulled earlier
+      // first to make room. Progress is measured on the chain's
+      // final end, not on the anchor's own travel.
+      const pullCue = (k: number, amount: number): boolean => {
+        const bound = () => Math.max(0, k > 0 ? cues[k - 1].end + gap : 0);
+        const want = +(cues[k].stagedStart - amount).toFixed(3);
+        let target = Math.max(bound(), guardSnapEarlier(want, hits));
+        if (target >= cues[k].stagedStart && k > 0) {
+          if (pullCue(k - 1, amount)) {
+            place();
+            target = Math.max(bound(), guardSnapEarlier(want, hits));
+          }
+        }
+        if (target < cues[k].stagedStart) {
+          cues[k].stagedStart = target;
+          place();
+          return true;
+        }
+        return false;
+      };
+      for (let attempt = 0; attempt <= n && overflow > 0; attempt++) {
+        const before = cues[n - 1].end;
+        if (!pullCue(suffixStart, overflow)) break;
+        overflow = +(cues[n - 1].end - totalDuration).toFixed(3);
+        if (cues[n - 1].end >= before) break; // no progress — best effort stands
+      }
+    }
+    place();
+    if (cues[n - 1].end > totalDuration) cues[n - 1].end = totalDuration;
+    // A pulled chain can leave the closing cue short of the end it
+    // was staged to hold — restore the hold (extending only).
+    if (lastRunsToEnd && cues[n - 1].end < totalDuration) cues[n - 1].end = totalDuration;
+  }
+
+  // Rule 3 — the transition guard. Boundaries inside a hit's ±0.3s
+  // zone shift to the nearest legal edge (an edge inside another
+  // hit's zone is not legal); a shift that would starve the cue's
+  // own floor extends its other boundary, pushing the chain.
+  const pushFrom = (k: number, delta: number) => {
+    for (let j = k; j < n; j++) {
+      cues[j].start = +(cues[j].start + delta).toFixed(3);
+      cues[j].end = +(cues[j].end + delta).toFixed(3);
+    }
+    if (cues[n - 1].end > totalDuration) cues[n - 1].end = totalDuration;
+  };
+  for (let k = 0; k < n; k++) {
+    const c = cues[k];
+    if (inGuardZone(c.start, hits)) {
+      const earlier = guardSnapEarlier(c.start, hits);
+      const later = guardSnapLater(c.start, hits);
+      const prevBound = k > 0 ? cues[k - 1].end + gap : 0;
+      if (earlier >= prevBound - 1e-9 && c.start - earlier <= later - c.start) {
+        c.start = earlier;
+      } else {
+        c.start = later;
+        if (c.end - c.start < c.floor) {
+          const newEnd = guardSnapLater(+(c.start + c.floor).toFixed(3), hits);
+          const delta = k + 1 < n ? +(newEnd + gap - cues[k + 1].start).toFixed(3) : 0;
+          c.end = newEnd;
+          if (delta > 0) pushFrom(k + 1, delta);
+          if (k === n - 1 && c.end > totalDuration) c.end = totalDuration;
+        }
+      }
+    }
+    // The closing cue's end at the film's final frame is a hold,
+    // not a landing — it is exempt from the guard.
+    const heldEnd = k === n - 1 && c.end >= totalDuration - 1e-6;
+    if (!heldEnd && inGuardZone(c.end, hits)) {
+      const earlier = guardSnapEarlier(c.end, hits);
+      const later = guardSnapLater(c.end, hits);
+      const canEarlier = c.end - earlier <= c.end - c.start - c.floor + 1e-9;
+      const nextBound = k + 1 < n ? cues[k + 1].start - gap : totalDuration;
+      const canLater = later <= nextBound + 1e-9;
+      if (canEarlier && (!canLater || c.end - earlier <= later - c.end)) {
+        c.end = earlier;
+      } else if (canLater) {
+        c.end = later;
+      } else {
+        c.end = later;
+        const delta = k + 1 < n ? +(later + gap - cues[k + 1].start).toFixed(3) : 0;
+        if (delta > 0) pushFrom(k + 1, delta);
+      }
+    }
+  }
+
+  // Backstop — sequence legality whatever the passes produced:
+  // ordered, gapped, inside the film, never inverted.
+  for (let k = 0; k < n; k++) {
+    const c = cues[k];
+    if (c.start < 0) c.start = 0;
+    if (k > 0 && c.start < cues[k - 1].end + gap) {
+      const trimTo = Math.max(cues[k - 1].start + 0.1, c.start - gap);
+      if (trimTo < cues[k - 1].end) cues[k - 1].end = +trimTo.toFixed(3);
+      if (c.start < cues[k - 1].end + gap) c.start = +(cues[k - 1].end + gap).toFixed(3);
+    }
+    if (c.end > totalDuration) c.end = totalDuration;
+    if (c.end < c.start + 0.1) c.end = Math.min(totalDuration, +(c.start + 0.1).toFixed(3));
+    if (c.end < c.start + 0.1) c.start = Math.max(0, +(c.end - 0.1).toFixed(3));
+  }
+
+  const out: Array<{ startTime: number; endTime: number }> = new Array(n);
+  for (const c of cues) {
+    out[c.idx] = { startTime: +c.start.toFixed(3), endTime: +c.end.toFixed(3) };
+  }
+  return out;
+}
+
 /**
  * Convert every recipe text item whose words are one of the promo
  * fields into a beat-timed caption item. Returns the project
  * unchanged when nothing matches (photo recipes with no field text
  * staged as items keep their design).
  */
-/** R53 Kinetic Type v2 — the promo field a converted cue came from. */
-export type PromoFieldRole = 'hook' | 'sub' | 'cta';
 
 export function convertPromoTextToCaptions(
   project: Project,
@@ -220,9 +530,29 @@ export function convertPromoTextToCaptions(
   // captions that would stack on screen — serialize the windows
   // first so no two converted cues are ever visible at once.
   const totalDuration = project.items.reduce((m, i) => Math.max(m, i.endTime), 0);
-  const windows = serializeCaptionWindows(
+  const serialized = serializeCaptionWindows(
     matched.map((i) => ({ startTime: i.startTime, endTime: i.endTime })),
     { totalDuration },
+  );
+  // R53 Kinetic Type v2 — role treatment: the cue's field role
+  // (aligned by index with fieldTexts, first normalized match)
+  // picks a kinetic animation kind. These kinds exist ONLY here —
+  // no style hint or editor control produces them. No role (or no
+  // fieldRoles at all) leaves `animation` unset, exactly as before.
+  const roles = matched.map((item) =>
+    fieldRoles
+      ? fieldRoles[fieldTexts.findIndex((f) => normalize(f) === normalize(item.text))]
+      : undefined,
+  );
+  // R55 — the readability law (see the banner above): flip the
+  // finale pair, honour the reading-time floors, clear the
+  // transition hits. Word timings and placement below are computed
+  // from these lawful windows, so the whole cue follows.
+  const windows = applyCaptionReadability(
+    serialized,
+    matched.map((item, i) => ({ text: item.text, role: roles[i] })),
+    transitionHitTimes(project),
+    totalDuration,
   );
   matched.forEach((item, idx) => {
     const win = windows[idx];
@@ -231,14 +561,7 @@ export function convertPromoTextToCaptions(
       .filter((b) => b >= win.startTime && b < win.endTime)
       .map((b) => b - win.startTime);
     const placement = promoCaptionPlacement(project, item, win, styleId, sizeScale);
-    // R53 Kinetic Type v2 — role treatment: the cue's field role
-    // (aligned by index with fieldTexts, first normalized match)
-    // picks a kinetic animation kind. These kinds exist ONLY here —
-    // no style hint or editor control produces them. No role (or no
-    // fieldRoles at all) leaves `animation` unset, exactly as before.
-    const role = fieldRoles
-      ? fieldRoles[fieldTexts.findIndex((f) => normalize(f) === normalize(item.text))]
-      : undefined;
+    const role = roles[idx];
     const caption: CaptionTimelineItem = {
       id: generateTimelineId('item'),
       type: 'caption',
@@ -252,6 +575,11 @@ export function convertPromoTextToCaptions(
       sizeScale: placement.sizeScale,
       anchorY: placement.anchorY,
       ...(placement.anchorFraction !== undefined ? { anchorFraction: placement.anchorFraction } : {}),
+      // R55 rule 4 — finale cues (sub/CTA) enter at full strength
+      // within 0.15s; hooks keep their choreographed entrances.
+      ...(role === 'sub' || role === 'cta'
+        ? { enterSeconds: FINALE_CAPTION_ENTER_SECONDS }
+        : {}),
       source: 'manual',
       editable: true,
     };

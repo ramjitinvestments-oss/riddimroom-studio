@@ -1788,11 +1788,16 @@ export function computeCaptionPhase(
   cueDurationSeconds: number,
   riseDistancePx: number,
   pulseStartSeconds?: number,
+  enterCapSeconds?: number,
 ): CaptionPhase {
   const cap = Math.max(0.05, cueDurationSeconds / 3);
   const enterCatalog = findTransitionPreset(CAPTION_ENTER_PRESET[motion])?.defaultDurationSeconds ?? 0.35;
   // Slam's block entrance is deliberately faster than the catalog pop.
-  const enterDur = motion === 'slam' ? Math.min(CAPTION_SLAM_ENTER_SECONDS, cap) : Math.min(enterCatalog, cap);
+  let enterDur = motion === 'slam' ? Math.min(CAPTION_SLAM_ENTER_SECONDS, cap) : Math.min(enterCatalog, cap);
+  // R55: a cue may carry its own entrance cap (the promo readability
+  // law's finale cues) — the entrance completes within the cap, so
+  // the readable window is real from the cue's first moments.
+  if (enterCapSeconds !== undefined) enterDur = Math.min(enterDur, Math.max(0.01, enterCapSeconds));
   const exitDur = Math.min(CAPTION_EXIT_FADE_SECONDS, cap);
   let opacityMul = 1;
   let scaleMul = 1;
@@ -2007,6 +2012,7 @@ function drawCaptionItem(
       // Pulse's heartbeat starts when the last word lands; the phase
       // function falls back to 55% of the cue when there are no words.
       item.words.length > 0 ? item.words[item.words.length - 1].start : undefined,
+      item.enterSeconds,
     );
     if (phase.opacityMul < 1 || phase.scaleMul !== 1 || phase.offsetYPx !== 0) {
       const blockCenterY = (firstLineCenterY + lastLineCenterY) / 2;
