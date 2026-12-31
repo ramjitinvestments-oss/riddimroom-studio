@@ -74,9 +74,9 @@ describe('promo recipe builders', () => {
     expect(validateProject(project).valid).toBe(true);
     const images = project.items.filter((i) => i.type === 'image');
     // R53 Lever 3: blurred stage + 5 bands + sharp lock plate + sweep
-    // + blurred card-phase backdrop + CTA card (was 9 in R51: the old
-    // sharp plate counted once and there was no separate lock plate).
-    expect(images.length).toBe(10);
+    // + blurred card-phase backdrop + CTA card. R54 adds the clean
+    // opening plate in front of the stage (10 → 11).
+    expect(images.length).toBe(11);
     const texts = project.items.filter((i) => i.type === 'text');
     expect(texts.length).toBe(2);
     // bands land in order
@@ -135,6 +135,11 @@ describe('promo recipe round 2', () => {
     expect(validateProject(p).valid).toBe(true);
     const nums = p.items.filter((i) => i.type === 'text' && ['3', '2', '1'].includes(i.text));
     expect(nums.length).toBe(3);
+    // R54: the stage art opens at FULL opacity — frame 0 is the
+    // clean artwork, not the old 0.55 dim stage.
+    const stage = (p.items.filter((i) => i.type === 'image') as Array<{ startTime: number; opacity?: number }>)[0];
+    expect(stage.startTime).toBe(0);
+    expect(stage.opacity ?? 1).toBe(1);
   });
 
   it('newsflash stacks headline and lower third', () => {
@@ -258,25 +263,32 @@ describe('R51 design round — open bright, clear bands, blurred fills', () => {
       asset: fakeAsset(`sb${i}`, 1136, Math.round(1408 * (band.y1 - band.y0))), band,
     }));
 
-  it('kinetic opens on the full-brightness picture: plate at full opacity from frame 0, slices land from 0', () => {
+  it('kinetic opens on the CLEAN frame: sharp plate at full opacity from frame 0, slices land after the opening hold', () => {
     const art = fakeAsset('smores', 1136, 1408);
     const p = buildKineticProject(createDefaultProject('u', 'K'), art, smoresSlices(), smoresTexts, { duration: 15 });
     const images = p.items.filter((i) => i.type === 'image') as Array<{
-      zIndex: number; startTime: number; opacity?: number; fade?: { fadeInDuration: number }; backdropBlur?: boolean;
+      zIndex: number; startTime: number; endTime: number; opacity?: number; fade?: { fadeInDuration: number }; backdropBlur?: boolean;
     }>;
-    // R53 Lever 3: the frame-0 item at zIndex 1 is now the blurred
-    // stage (full opacity, so frame 0 is still bright picture); the
-    // sharp plate only appears at build-lock — see the R53 pins below.
-    const plate = images.find((i) => i.zIndex === 1 && i.startTime === 0)!;
+    // R54 (owner's clean-frame law): frame 0 is the sharp opening
+    // plate — full artwork, full opacity, no blur, no fade-in. The
+    // R53 blurred stage only starts when the plate ends (the legacy
+    // opening hold is 1.6s), and the first slice lands with it.
+    const plate = images.find((i) => i.zIndex === 2 && i.startTime === 0)!;
     expect(plate).toBeTruthy();
+    expect(plate.backdropBlur).toBeFalsy();
     expect(plate.opacity ?? 1).toBe(1);
     expect(plate.fade?.fadeInDuration ?? 0).toBe(0);
+    expect(plate.endTime).toBe(1.6);
+    const stage = images.find((i) => i.zIndex === 1)!;
+    expect(stage.backdropBlur).toBe(true);
+    expect(stage.startTime).toBe(plate.endTime);
     const firstSlice = images.filter((i) => i.zIndex >= 10 && i.zIndex < 40).sort((a, b) => a.startTime - b.startTime)[0];
-    expect(firstSlice.startTime).toBe(0);
+    expect(firstSlice.startTime).toBe(plate.endTime);
     // The card phase sits on a blurred fill; the card itself stays sharp and unfaded.
-    // (Find the card-phase backdrop specifically: startTime > 0 — the
-    // frame-0 stage is also backdropBlur now, at full opacity.)
-    const backdrop = images.find((i) => i.backdropBlur && i.startTime > 0);
+    // (Find the card-phase backdrop specifically: it is the blurred
+    // item that runs to the full duration — the R54 stage is also
+    // backdropBlur, but it ends at buildEnd at full opacity.)
+    const backdrop = images.find((i) => i.backdropBlur && i.endTime === 15);
     expect(backdrop).toBeTruthy();
     expect(backdrop!.opacity ?? 1).toBeLessThan(0.9);
     const card = images.find((i) => i.zIndex === 50)!;
@@ -359,7 +371,7 @@ describe('R53 Pulse Director — rollout recipes on the grid', () => {
     }
   });
 
-  it('kinetic with slices: no sharp full art before lockTime, a blurred stage instead; sharp plate starts at the last slice landing', async () => {
+  it('kinetic with slices: frame 0 is the sharp opening plate; the blurred stage starts when it ends; sharp art returns only at lockTime', async () => {
     const { syntheticPulse } = await import('./pulse');
     const pulse = syntheticPulse(104, 12);
     const p = buildKineticProject(createDefaultProject('u', 'K'), art, slices(), texts, { duration: 12, pulse });
@@ -371,18 +383,29 @@ describe('R53 Pulse Director — rollout recipes on the grid', () => {
     const images = p.items.filter((i) => i.type === 'image') as unknown as Img[];
     const sliceItems = images.filter((i) => i.zIndex >= 10 && i.zIndex < 40).sort((a, b) => a.startTime - b.startTime);
     const lockTime = sliceItems[sliceItems.length - 1].startTime;
-    // The stage under the slices: blurred, full opacity, from frame 0.
-    const stage = images.find((i) => i.zIndex === 1 && i.startTime === 0)!;
+    const openEnd = sliceItems[0].startTime;
+    // R54: the opening plate — sharp full art from frame 0, full
+    // opacity, unblurred, ending exactly when the build begins.
+    const opener = images.find((i) => i.zIndex === 2)!;
+    expect(opener.startTime).toBe(0);
+    expect(opener.endTime).toBe(openEnd);
+    expect(opener.backdropBlur).toBeFalsy();
+    expect(opener.opacity ?? 1).toBe(1);
+    // The stage under the slices: blurred, full opacity, starting
+    // at openEnd with the flash transition hit — never at frame 0.
+    const stage = images.find((i) => i.zIndex === 1)!;
     expect(stage.backdropBlur).toBe(true);
     expect(stage.opacity ?? 1).toBe(1);
-    // No sharp (non-blurred) full-art item is active before lockTime:
-    // full-art items are the ones carrying the art asset itself outside
-    // the slice z-range; before lockTime only the blurred stage qualifies.
-    const sharpFullArtBeforeLock = images.filter(
-      (i) => i.mediaAssetId === art.id && !i.backdropBlur && i.startTime < lockTime - 0.001,
+    expect(stage.startTime).toBe(openEnd);
+    expect(stage.animation?.entrance).toBe('flash');
+    // Between the opening plate and the lock, NO sharp full-art
+    // item exists — a travelling slice never crosses the sharp
+    // flyer (the R52 double-print stays dead).
+    const sharpFullArtMidBuild = images.filter(
+      (i) => i.mediaAssetId === art.id && !i.backdropBlur && i.startTime >= openEnd - 0.001 && i.startTime < lockTime - 0.001,
     );
-    expect(sharpFullArtBeforeLock).toEqual([]);
-    // The sharp plate starts exactly at the last slice's landing, with a flash.
+    expect(sharpFullArtMidBuild).toEqual([]);
+    // The sharp plate returns exactly at the last slice's landing, with a flash.
     const plate = images.find((i) => i.zIndex === 40)!;
     expect(plate.startTime).toBe(lockTime);
     expect(plate.backdropBlur).toBeFalsy();
@@ -418,5 +441,42 @@ describe('R53 Pulse Director — rollout recipes on the grid', () => {
     // Finale card carries the snap-zoom hit.
     const card = images.find((i) => i.zIndex === 50) as unknown as { animation?: { entrance: string } };
     expect(card.animation?.entrance).toBe('snap-zoom');
+  });
+});
+
+describe('R54 clean frame — frame 0 is the sharp plate', () => {
+  const art = fakeAsset('r54-art', 1080, 1350);
+  const texts = { hook1: 'BIG NEWS', hook2: 'TONIGHT', cta: 'LINK IN BIO', sub: 'SAT • DEC 20' };
+  const slices = () =>
+    tilingBands(5).map((band, i) => ({
+      asset: fakeAsset(`r54b${i}`, 1080, Math.round(1350 * (band.y1 - band.y0))), band,
+    }));
+
+  it('the only image active at t=0 is the sharp, unblurred full artwork — with and without a pulse', async () => {
+    const { syntheticPulseForSkin } = await import('./pulse');
+    const builds = [
+      buildKineticProject(createDefaultProject('u', 'k'), art, slices(), texts, { duration: 15 }),
+      buildKineticProject(createDefaultProject('u', 'k'), art, slices(), texts, {
+        duration: 15, pulse: syntheticPulseForSkin('dancehall-raw', 15),
+      }),
+      buildKineticProject(createDefaultProject('u', 'k'), art, slices(), texts, {
+        duration: 12, pulse: syntheticPulseForSkin('gospel-light', 12),
+      }),
+    ];
+    type Img = { startTime: number; endTime: number; opacity?: number; backdropBlur?: boolean; mediaAssetId: string };
+    for (const p of builds) {
+      const atZero = (p.items.filter((i) => i.type === 'image') as unknown as Img[])
+        .filter((i) => i.startTime <= 0 && i.endTime > 0);
+      expect(atZero.length).toBe(1);
+      expect(atZero[0].mediaAssetId).toBe(art.id);
+      expect(atZero[0].backdropBlur).toBeFalsy();
+      expect(atZero[0].opacity ?? 1).toBe(1);
+      // …and it ends exactly when the first slice lands (no overlap,
+      // so no slice ever travels over the sharp flyer).
+      const firstSlice = (p.items.filter((i) => i.type === 'image') as unknown as Img[])
+        .filter((i) => i.mediaAssetId !== art.id)
+        .sort((a, b) => a.startTime - b.startTime)[0];
+      expect(atZero[0].endTime).toBe(firstSlice.startTime);
+    }
   });
 });

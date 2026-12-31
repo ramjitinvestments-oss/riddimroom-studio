@@ -24,7 +24,7 @@ import { addTextItem } from '../timeline/insert';
 import { getGradePreset } from '../grades';
 import type { Band } from './analyze';
 import type { PulseMap } from './pulse';
-import { firstEventAtOrAfter, pickEvents, snapNearest } from './pulse';
+import { firstEventAtOrAfter, pickEvents, snapDown, snapNearest } from './pulse';
 
 export type PromoRecipeId =
   | 'kinetic-build' | 'logo-build' | 'slam' | 'spin-slam'
@@ -319,8 +319,9 @@ function addPhotoCuts(
 }
 
 /**
- * KINETIC BUILD (flyers/posters): ambient plate → bands land staggered on
- * the beat → light-sweep shine across the assembled art → CTA card + texts.
+ * KINETIC BUILD (flyers/posters): clean sharp plate opens (R54) → flash
+ * hit on the beat → bands land staggered on the beat over a blurred
+ * stage → light-sweep shine across the assembled art → CTA card + texts.
  */
 export function buildKineticProject(
   project: Project,
@@ -341,25 +342,64 @@ export function buildKineticProject(
   const buildEnd = D * 0.6;
   const pulse = opts?.pulse;
   const stagger = 0.32 / skin.energy;
+  // R54 — the clean open. The film OPENS on the complete sharp
+  // artwork (the R51 composition: art in its band, the hook words
+  // performing in theirs) and holds it through the opening hook
+  // beats; only then does the slice build begin. R53's blurred
+  // stage made frame 0 a colour smear and the owner ruled it
+  // unacceptable — frame 0 must be a CLEAN frame: sharp, complete,
+  // full brightness. The hold ends ON the grid when a pulse is
+  // supplied (one beat after the last hook lands, mirroring
+  // addHookTexts' own hook times), else after a fixed 1.6s
+  // opening; it is clamped to always leave ≥1.5s of build, snapped
+  // down to the grid when the clamp engages so the hit stays on a
+  // beat.
+  const hook1At = pulse ? firstEventAtOrAfter(pulse, 0.2) : 0.25;
+  const hook2At = pulse ? firstEventAtOrAfter(pulse, hook1At + 0.35) : 0.85;
+  const hookBase = texts.hook2 ? hook2At : texts.hook1 ? hook1At : 0;
+  let openEnd = pulse ? firstEventAtOrAfter(pulse, hookBase + pulse.period) : 1.6;
+  const latestOpen = buildEnd - 1.5;
+  if (openEnd > latestOpen) {
+    openEnd = pulse ? Math.max(0, snapDown(pulse, latestOpen)) : latestOpen;
+  }
   // R53 Lever 1: slice landings land on the pulse grid when one is
   // supplied (pickEvents follows the energy curve); otherwise the
-  // legacy stagger stands.
-  const landings = pulse
-    ? pickEvents(pulse, 0, buildEnd, slices.length)
-    : slices.map((_, i) => i * stagger);
-  const lockTime = landings.length ? landings[landings.length - 1] : 0;
+  // legacy stagger stands. R54: the build starts at openEnd — the
+  // sharp opening plate is gone before the first slice travels, so
+  // the R52 double-print can never occur.
+  // The last landing must leave the slice a nonzero span before
+  // buildEnd; with a pulse the cap snaps DOWN to the grid so the
+  // landing stays on a beat.
+  const landingCap = pulse ? snapDown(pulse, buildEnd - 0.1) : buildEnd - 0.1;
+  const landings = (
+    pulse
+      ? pickEvents(pulse, openEnd, buildEnd, slices.length)
+      : slices.map((_, i) => openEnd + i * stagger)
+  ).map((t) => Math.min(Math.max(t, openEnd), landingCap));
+  const lockTime = landings.length ? landings[landings.length - 1] : openEnd;
 
   if (slices.length > 0) {
-    // R53 Lever 3 (always): the item under travelling slices is NO
-    // LONGER the sharp plate — a slice mid-entrance printed its
+    // R54: the opening plate — the sharp full art exactly as R51
+    // composed it, full brightness, no fade, with a gentle eased
+    // push toward the transition beat (the punch vocabulary). It
+    // ends AT openEnd; nothing sharp ever overlaps a travelling
+    // slice.
+    next = addItem(next, imageItem(next, trackId, art, rect, {
+      startTime: 0, endTime: openEnd, zIndex: 2, colorGrade: skin.grade,
+      endTransform: { position: { x: rect.cx, y: rect.cy }, scale: rect.scale * 1.05, opacity: 1, eased: true },
+    }));
+    // R53 Lever 3 (always): the item under travelling slices is
+    // NEVER the sharp plate — a slice mid-entrance printed its
     // lines displaced over the identical sharp lines beneath it
     // (the R52 ghosting). The stage is the blurred cover fill (no
-    // legible text to collide with) at full opacity, so frame 0
-    // stays bright picture per the R51 law; the sharp full art
-    // exists exactly once, appearing at build-lock with a flash.
+    // legible text to collide with). R54: the stage starts at
+    // openEnd with a flash entrance — the transition hit on the
+    // grid beat — and the sharp full art exists exactly once more,
+    // at build-lock, with its own flash.
     const stageRect = artRect(next, art, 'fill');
     next = addItem(next, imageItem(next, trackId, art, stageRect, {
-      startTime: 0, endTime: buildEnd, zIndex: 1, opacity: 1, backdropBlur: true, colorGrade: skin.grade,
+      startTime: openEnd, endTime: buildEnd, zIndex: 1, opacity: 1, backdropBlur: true, colorGrade: skin.grade,
+      animation: { entrance: 'flash', intensity: Math.min(1.5, skin.energy) },
     }));
     next = addItem(next, imageItem(next, trackId, art, rect, {
       startTime: lockTime, endTime: buildEnd, zIndex: 40,
@@ -378,7 +418,7 @@ export function buildKineticProject(
     const bandCenterYPx = topPx + ((slice.band.y0 + slice.band.y1) / 2) * rect.heightPx;
     const bandRect = rectFor(next, slice.asset, rect.widthPx, W / 2, bandCenterYPx);
     next = addItem(next, imageItem(next, trackId, slice.asset, bandRect, {
-      startTime: landings[i] ?? i * stagger, endTime: buildEnd, zIndex: 10 + i,
+      startTime: landings[i] ?? Math.min(openEnd + i * stagger, landingCap), endTime: buildEnd, zIndex: 10 + i,
       animation: { entrance: sliceDeck[i].entrance, intensity: skin.energy },
       colorGrade: skin.grade,
     }));
@@ -387,8 +427,11 @@ export function buildKineticProject(
   if (slices.length > 0 || pulse) {
     // R53 Lever 5: the light-sweep is demoted from middle-carrier to
     // a short accent on the build-lock, crossing the locked plate.
+    // (No-slices builds keep the R53 placement: the accent opens
+    // the film at 0 — there is no lock to land on.)
+    const sweepStart = slices.length > 0 ? lockTime : 0;
     next = addItem(next, imageItem(next, trackId, art, rect, {
-      startTime: lockTime, endTime: Math.min(buildEnd, lockTime + 1.1), zIndex: 41,
+      startTime: sweepStart, endTime: Math.min(buildEnd, sweepStart + 1.1), zIndex: 41,
       motion: { type: 'light-sweep', intensity: Math.min(2, 1.2 * skin.energy) }, colorGrade: skin.grade,
     }));
   } else {
@@ -573,7 +616,11 @@ export function buildCountdownProject(
   const rect = artRect(next, art, opts?.fit ?? 'fit');
 
   next = addItem(next, imageItem(next, trackId, art, rect, {
-    startTime: 0, endTime: D, zIndex: 10, opacity: 0.55,
+    // R54: the stage art stands at FULL opacity from frame 0 — at
+    // 0.55 the film opened on the artwork dimmed to ~55% brightness,
+    // a dim stage under the owner's clean-frame law. The numbers
+    // land on top at their grid times regardless.
+    startTime: 0, endTime: D, zIndex: 10,
     motion: { type: 'punch-zoom', intensity: skin.energy }, colorGrade: skin.grade,
   }));
 
