@@ -140,6 +140,18 @@ describe('pickEvents', () => {
     for (let i = 1; i < picked.length; i++) expect(picked[i]).toBeGreaterThan(picked[i - 1]);
   });
 
+  it('spreads picks over TIME on a dense grid — no inherited tease hole (R53)', () => {
+    // 120 BPM, 15 s map, window [0, 9]: the thinned stream opens with
+    // 1 s-spaced tease events; index-quantile picks used to land the
+    // second slice at 3 s. Time-weighted picks keep every gap ≤ 2 s.
+    const p15 = syntheticPulse(120, 15);
+    const picked = pickEvents(p15, 0, 9, 7);
+    expect(picked).toEqual([0, 2, 3, 4.5, 6, 7.5, 9]);
+    for (let i = 1; i < picked.length; i++) {
+      expect(picked[i] - picked[i - 1]).toBeLessThanOrEqual(2);
+    }
+  });
+
   it('count 1 picks the grid time nearest the window end', () => {
     expect(pickEvents(p, 0, 10.2, 1)).toEqual([snapNearest(p, 10.2)]);
   });

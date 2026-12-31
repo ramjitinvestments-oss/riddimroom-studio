@@ -163,12 +163,28 @@ export function pickEvents(p: PulseMap, from: number, to: number, count: number)
   }
   if (candidates.length <= count) return candidates;
   if (count === 1) return [snapNearest(p, to)];
-  const n = candidates.length;
+  // Time-weighted quantile picks: each candidate "covers" the time
+  // since the previous one, and picks are spread evenly over that
+  // covered time — so landings follow the energy curve's density
+  // without inheriting its thinning as holes. (Index-quantile picks
+  // over the thinned stream left a 3 s gap before the second landing
+  // on a dense 120 BPM grid — R53 verification finding.)
+  const cum: number[] = [];
+  let acc = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    acc += i === 0 ? p.period : candidates[i] - candidates[i - 1];
+    cum.push(acc);
+  }
+  const total = acc;
   const picked: number[] = [];
-  for (let i = 0; i < count; i++) {
-    const idx = Math.round((i * (n - 1)) / (count - 1));
-    const v = candidates[idx];
-    if (picked.length === 0 || picked[picked.length - 1] !== v) picked.push(v);
+  let start = 0;
+  for (let j = 0; j < count; j++) {
+    const target = (total * j) / (count - 1);
+    const maxIdx = candidates.length - 1 - (count - 1 - j);
+    let idx = start;
+    while (idx < maxIdx && cum[idx] < target - 1e-9) idx++;
+    picked.push(candidates[idx]);
+    start = idx + 1;
   }
   return picked;
 }
