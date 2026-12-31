@@ -25,7 +25,21 @@ import { getCaptionStyle } from './styles';
  * per-frame numbers.
  */
 
-export type CaptionMotionKind = 'fade' | 'pop' | 'rise';
+/**
+ * The block-motion vocabulary. 'fade' | 'pop' | 'rise' are the calm
+ * editor kinds: style hints map ONLY to these (see
+ * captionMotionForStyleHint) and the editor's Caption motion panel
+ * offers only these plus 'off'/'style'.
+ *
+ * R53 Kinetic Type v2 adds 'slam' | 'stack' | 'pulse' — per-word
+ * choreography that exists ONLY on promo-converted cues:
+ * viralCaptions assigns them by field role (hook/CTA/sub) when it
+ * builds a cue. No style hint ever resolves to them and no editor
+ * control can set them, so editor captions behave exactly as before;
+ * a project that happens to contain one simply reports it through
+ * resolveCaptionMotion / captionMotionSelection like any override.
+ */
+export type CaptionMotionKind = 'fade' | 'pop' | 'rise' | 'slam' | 'stack' | 'pulse';
 
 /** A cue's stored override: a kind forces it, 'off' kills motion, absent follows the style. */
 export type CaptionMotionSetting = CaptionMotionKind | 'off';

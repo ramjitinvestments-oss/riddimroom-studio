@@ -15,6 +15,10 @@ import {
   planProjectAudioMix,
   VIDEO_ENCODER_TUNING,
   AUDIO_ENCODER_TUNING,
+  LIMITED_BT709_COLOR_SPACE,
+  rgbaToLimitedBt709I420,
+  createLimitedBt709FrameProcess,
+  type RgbaReadableSample,
   encodeFramesToMp4,
   withStallTimeout,
   MediabunnyCapabilityError,
@@ -664,5 +668,103 @@ describe('R40 P-12 — runtime fallback at the selection point', () => {
     expect(imageBranch).toContain('failedMedia.push(asset.fileName || asset.id)');
     expect(imageBranch).toContain('naturalWidth > 0');
     expect(imageBranch).not.toContain("addEventListener('error', () => resolve()");
+  });
+});
+
+describe('R53 — Mediabunny colour gate (limited-range BT.709 frames)', () => {
+  it('the colour description the exporter stamps on every frame is BT.709 limited', () => {
+    expect(LIMITED_BT709_COLOR_SPACE).toEqual({
+      primaries: 'bt709',
+      transfer: 'bt709',
+      matrix: 'bt709',
+      fullRange: false,
+    });
+  });
+
+  const solid = (r: number, g: number, b: number, w = 2, h = 2) => {
+    const px = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b; px[i * 4 + 3] = 255;
+    }
+    return px;
+  };
+
+  it('converts black/white to the limited-range endpoints 16/235 with neutral chroma', () => {
+    const black = rgbaToLimitedBt709I420(solid(0, 0, 0), 2, 2);
+    expect(black).toHaveLength(4 + 1 + 1); // I420: Y plane + two quarter-size chroma planes
+    expect([...black.slice(0, 4)]).toEqual([16, 16, 16, 16]);
+    expect(black[4]).toBe(128);
+    expect(black[5]).toBe(128);
+    const white = rgbaToLimitedBt709I420(solid(255, 255, 255), 2, 2);
+    expect([...white.slice(0, 4)]).toEqual([235, 235, 235, 235]);
+    expect(white[4]).toBe(128);
+    expect(white[5]).toBe(128);
+  });
+
+  it('converts primaries with the BT.709 matrix (not BT.601)', () => {
+    // Pure red: Y = 16 + 219*0.2126 ≈ 63 (BT.601 would give ≈ 81);
+    // pure blue: U saturates at the limited-range ceiling ≈ 240.
+    const red = rgbaToLimitedBt709I420(solid(255, 0, 0), 2, 2);
+    expect(red[0]).toBe(63);
+    const blue = rgbaToLimitedBt709I420(solid(0, 0, 255), 2, 2);
+    expect(blue[0]).toBe(32);
+    expect(blue[4]).toBe(240);
+    // No converted value ever leaves the limited ranges.
+    for (const frame of [red, blue, rgbaToLimitedBt709I420(solid(0, 255, 0), 2, 2)]) {
+      for (let i = 0; i < 4; i++) expect(frame[i]).toBeGreaterThanOrEqual(16);
+      for (let i = 0; i < 4; i++) expect(frame[i]).toBeLessThanOrEqual(235);
+      expect(frame[4]).toBeGreaterThanOrEqual(16);
+      expect(frame[4]).toBeLessThanOrEqual(240);
+    }
+  });
+
+  it('honours a padded row stride', () => {
+    const w = 2, h = 2, stride = w * 4 + 4;
+    const px = new Uint8Array(stride * h).fill(99); // padding garbage must be ignored
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * stride + x * 4;
+      px[i] = 255; px[i + 1] = 255; px[i + 2] = 255; px[i + 3] = 255;
+    }
+    const out = rgbaToLimitedBt709I420(px, w, h, stride);
+    expect([...out.slice(0, 4)]).toEqual([235, 235, 235, 235]);
+  });
+
+  it('the frame process wraps converted pixels in a sample carrying the limited BT.709 description', async () => {
+    const calls: Array<{ data: Uint8Array; init: unknown }> = [];
+    const process = createLimitedBt709FrameProcess((data, init) => {
+      calls.push({ data, init });
+      return { made: true };
+    });
+    const sample: RgbaReadableSample = {
+      codedWidth: 2, codedHeight: 2, timestamp: 0.5, duration: 1 / 30,
+      allocationSize: () => 16,
+      copyTo: async (dest) => { dest.set(solid(255, 255, 255)); return [{ offset: 0, stride: 8 }]; },
+    };
+    const result = await process(sample);
+    expect(result).toEqual({ made: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init).toEqual({
+      format: 'I420', codedWidth: 2, codedHeight: 2, timestamp: 0.5, duration: 1 / 30,
+      colorSpace: LIMITED_BT709_COLOR_SPACE,
+    });
+    expect([...calls[0].data.slice(0, 4)]).toEqual([235, 235, 235, 235]);
+  });
+
+  it('the frame process passes an odd-sized sample through untouched (AVC refuses odd sizes upstream)', async () => {
+    const process = createLimitedBt709FrameProcess(() => { throw new Error('factory must not run'); });
+    const sample = { codedWidth: 3, codedHeight: 2, timestamp: 0, duration: 0 } as unknown as RgbaReadableSample;
+    await expect(process(sample)).resolves.toBe(sample);
+  });
+
+  it('encodeFramesToMp4 wires the limited-range process into the CanvasSource (source pin)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { dirname, join } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'mediabunnyExporter.ts'), 'utf8');
+    const start = src.indexOf('new CanvasSource(canvas');
+    const config = src.slice(start, start + 1600);
+    expect(config).toContain('transform:');
+    expect(config).toContain('createLimitedBt709FrameProcess');
+    expect(config).toContain('new VideoSample(data, init)');
   });
 });

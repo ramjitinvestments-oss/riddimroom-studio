@@ -97,6 +97,41 @@ describe('convertPromoTextToCaptions', () => {
     for (const c of caps) if (c.type === 'caption') expect(c.sizeScale).toBe(1.25);
   });
 
+  it('R53 role treatments: short hook slams, long hook stacks, sub stacks, CTA pulses', () => {
+    const base = createDefaultProject('u1', 'Roles', 1080, 1920, { watermarkEnabled: false });
+    const project = buildSlamProject(base, asset, {
+      hook1: 'ONE NIGHT.', hook2: 'TWO SOUNDS.', sub: 'SAT - DEC 20', cta: 'TICKETS OUT NOW',
+    }, { duration: 12 });
+    const fields = ['ONE NIGHT.', 'TWO SOUNDS.', 'SAT - DEC 20', 'TICKETS OUT NOW'];
+    const out = convertPromoTextToCaptions(project, fields, [], 'viral-gold-pop', 1, ['hook', 'hook', 'sub', 'cta']);
+    const caps = out.items.filter((i) => i.type === 'caption') as Array<{ words: Array<{ text: string }>; animation?: string }>;
+    const byText = (t: string) => caps.find((c) => c.words.map((w) => w.text).join(' ').includes(t));
+    expect(byText('NIGHT')?.animation).toBe('slam'); // hook, 2 words
+    expect(byText('SOUNDS')?.animation).toBe('slam'); // hook, 2 words
+    expect(byText('DEC')?.animation).toBe('stack'); // sub
+    expect(byText('TICKETS')?.animation).toBe('pulse'); // cta
+  });
+
+  it('R53 role treatments: a hook longer than two words stacks instead of slamming', () => {
+    const base = createDefaultProject('u1', 'LongHook', 1080, 1920, { watermarkEnabled: false });
+    const project = buildSlamProject(base, asset, { hook1: 'ONE NIGHT ONLY LIVE' }, { duration: 12 });
+    const out = convertPromoTextToCaptions(project, ['ONE NIGHT ONLY LIVE'], [], 'viral-gold-pop', 1, ['hook']);
+    const caps = out.items.filter((i) => i.type === 'caption') as Array<{ animation?: string }>;
+    expect(caps.length).toBeGreaterThan(0);
+    expect(caps.every((c) => c.animation === 'stack')).toBe(true);
+  });
+
+  it('R53: without fieldRoles every converted cue keeps animation unset (pre-R53 behaviour)', () => {
+    const base = createDefaultProject('u1', 'NoRoles', 1080, 1920, { watermarkEnabled: false });
+    const project = buildSlamProject(base, asset, {
+      hook1: 'ONE NIGHT.', hook2: 'TWO SOUNDS.', sub: 'SAT - DEC 20', cta: 'TICKETS OUT NOW',
+    }, { duration: 12 });
+    const out = convertPromoTextToCaptions(project, ['ONE NIGHT.', 'TWO SOUNDS.', 'SAT - DEC 20', 'TICKETS OUT NOW'], []);
+    const caps = out.items.filter((i) => i.type === 'caption') as Array<{ animation?: string }>;
+    expect(caps.length).toBeGreaterThan(0);
+    expect(caps.every((c) => c.animation === undefined)).toBe(true);
+  });
+
   it('no matching field text: the project passes through untouched', () => {
     const base = createDefaultProject('u1', 'Plain', 1080, 1920, { watermarkEnabled: false });
     const project = buildSlamProject(base, asset, { hook1: 'HELLO', hook2: '', sub: '', cta: '' }, { duration: 8 });

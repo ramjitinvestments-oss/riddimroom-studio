@@ -73,8 +73,10 @@ describe('promo recipe builders', () => {
     }, { duration: 12 });
     expect(validateProject(project).valid).toBe(true);
     const images = project.items.filter((i) => i.type === 'image');
-    // R51: plate + 5 bands + shine + blurred card-phase backdrop + CTA card
-    expect(images.length).toBe(9);
+    // R53 Lever 3: blurred stage + 5 bands + sharp lock plate + sweep
+    // + blurred card-phase backdrop + CTA card (was 9 in R51: the old
+    // sharp plate counted once and there was no separate lock plate).
+    expect(images.length).toBe(10);
     const texts = project.items.filter((i) => i.type === 'text');
     expect(texts.length).toBe(2);
     // bands land in order
@@ -262,6 +264,9 @@ describe('R51 design round — open bright, clear bands, blurred fills', () => {
     const images = p.items.filter((i) => i.type === 'image') as Array<{
       zIndex: number; startTime: number; opacity?: number; fade?: { fadeInDuration: number }; backdropBlur?: boolean;
     }>;
+    // R53 Lever 3: the frame-0 item at zIndex 1 is now the blurred
+    // stage (full opacity, so frame 0 is still bright picture); the
+    // sharp plate only appears at build-lock — see the R53 pins below.
     const plate = images.find((i) => i.zIndex === 1 && i.startTime === 0)!;
     expect(plate).toBeTruthy();
     expect(plate.opacity ?? 1).toBe(1);
@@ -269,7 +274,9 @@ describe('R51 design round — open bright, clear bands, blurred fills', () => {
     const firstSlice = images.filter((i) => i.zIndex >= 10 && i.zIndex < 40).sort((a, b) => a.startTime - b.startTime)[0];
     expect(firstSlice.startTime).toBe(0);
     // The card phase sits on a blurred fill; the card itself stays sharp and unfaded.
-    const backdrop = images.find((i) => i.backdropBlur);
+    // (Find the card-phase backdrop specifically: startTime > 0 — the
+    // frame-0 stage is also backdropBlur now, at full opacity.)
+    const backdrop = images.find((i) => i.backdropBlur && i.startTime > 0);
     expect(backdrop).toBeTruthy();
     expect(backdrop!.opacity ?? 1).toBeLessThan(0.9);
     const card = images.find((i) => i.zIndex === 50)!;
@@ -327,5 +334,89 @@ describe('R51 design round — open bright, clear bands, blurred fills', () => {
     for (const t of texts.filter((t) => t.text.startsWith('TICKETS') || t.text.startsWith('SUNDAY'))) {
       expect(t.position.y - halfBoxPct(t.fontSize)).toBeGreaterThanOrEqual(cardBottomPct - 0.01);
     }
+  });
+});
+
+describe('R53 Pulse Director — rollout recipes on the grid', () => {
+  const art = fakeAsset('pulse-art', 1080, 1350);
+  const texts = { hook1: 'BIG NEWS', hook2: 'TONIGHT', cta: 'LINK IN BIO', sub: 'SAT • DEC 20' };
+  const slices = () =>
+    tilingBands(5).map((band, i) => ({
+      asset: fakeAsset(`pb${i}`, 1080, Math.round(1350 * (band.y1 - band.y0))), band,
+    }));
+
+  it('kinetic / slam / countdown / newsflash build valid WITH a synthetic pulse at 12s and 15s', async () => {
+    const { syntheticPulseForSkin } = await import('./pulse');
+    for (const duration of [12, 15]) {
+      const pulse = syntheticPulseForSkin('dancehall-raw', duration);
+      const built = [
+        buildKineticProject(createDefaultProject('u', 'k'), art, slices(), texts, { duration, pulse }),
+        buildSlamProject(createDefaultProject('u', 's'), art, texts, { duration, pulse }),
+        buildCountdownProject(createDefaultProject('u', 'c'), art, texts, { duration, pulse }),
+        buildNewsflashProject(createDefaultProject('u', 'n'), art, texts, { duration, pulse }),
+      ];
+      for (const p of built) expect(validateProject(p).valid).toBe(true);
+    }
+  });
+
+  it('kinetic with slices: no sharp full art before lockTime, a blurred stage instead; sharp plate starts at the last slice landing', async () => {
+    const { syntheticPulse } = await import('./pulse');
+    const pulse = syntheticPulse(104, 12);
+    const p = buildKineticProject(createDefaultProject('u', 'K'), art, slices(), texts, { duration: 12, pulse });
+    type Img = {
+      zIndex: number; startTime: number; endTime: number; opacity?: number;
+      backdropBlur?: boolean; mediaAssetId: string; motion?: { type: string };
+      animation?: { entrance: string };
+    };
+    const images = p.items.filter((i) => i.type === 'image') as unknown as Img[];
+    const sliceItems = images.filter((i) => i.zIndex >= 10 && i.zIndex < 40).sort((a, b) => a.startTime - b.startTime);
+    const lockTime = sliceItems[sliceItems.length - 1].startTime;
+    // The stage under the slices: blurred, full opacity, from frame 0.
+    const stage = images.find((i) => i.zIndex === 1 && i.startTime === 0)!;
+    expect(stage.backdropBlur).toBe(true);
+    expect(stage.opacity ?? 1).toBe(1);
+    // No sharp (non-blurred) full-art item is active before lockTime:
+    // full-art items are the ones carrying the art asset itself outside
+    // the slice z-range; before lockTime only the blurred stage qualifies.
+    const sharpFullArtBeforeLock = images.filter(
+      (i) => i.mediaAssetId === art.id && !i.backdropBlur && i.startTime < lockTime - 0.001,
+    );
+    expect(sharpFullArtBeforeLock).toEqual([]);
+    // The sharp plate starts exactly at the last slice's landing, with a flash.
+    const plate = images.find((i) => i.zIndex === 40)!;
+    expect(plate.startTime).toBe(lockTime);
+    expect(plate.backdropBlur).toBeFalsy();
+    expect(plate.animation?.entrance).toBe('flash');
+  });
+
+  it('kinetic slice startTimes with a synthetic pulse are all on the pulse grid', async () => {
+    const { syntheticPulse } = await import('./pulse');
+    const pulse = syntheticPulse(104, 12);
+    const p = buildKineticProject(createDefaultProject('u', 'K'), art, slices(), texts, { duration: 12, pulse });
+    const sliceItems = (p.items.filter((i) => i.type === 'image') as Array<{ zIndex: number; startTime: number }>)
+      .filter((i) => i.zIndex >= 10 && i.zIndex < 40);
+    expect(sliceItems.length).toBe(5);
+    for (const s of sliceItems) {
+      const k = (s.startTime - pulse.phase) / pulse.period;
+      expect(Math.abs(k - Math.round(k))).toBeLessThan(0.01); // within ~1ms of a grid beat (3-dec rounding)
+    }
+  });
+
+  it('kinetic light-sweep is a ≤1.1s accent starting at lockTime', async () => {
+    const { syntheticPulse } = await import('./pulse');
+    const pulse = syntheticPulse(104, 12);
+    const p = buildKineticProject(createDefaultProject('u', 'K'), art, slices(), texts, { duration: 12, pulse });
+    type Img = { zIndex: number; startTime: number; endTime: number; motion?: { type: string } };
+    const images = p.items.filter((i) => i.type === 'image') as unknown as Img[];
+    const sliceItems = images.filter((i) => i.zIndex >= 10 && i.zIndex < 40).sort((a, b) => a.startTime - b.startTime);
+    const lockTime = sliceItems[sliceItems.length - 1].startTime;
+    const sweep = images.find((i) => i.motion?.type === 'light-sweep')!;
+    expect(sweep).toBeTruthy();
+    expect(sweep.startTime).toBe(lockTime);
+    expect(sweep.endTime - sweep.startTime).toBeLessThanOrEqual(1.1 + 0.001);
+    expect(sweep.zIndex).toBe(41);
+    // Finale card carries the snap-zoom hit.
+    const card = images.find((i) => i.zIndex === 50) as unknown as { animation?: { entrance: string } };
+    expect(card.animation?.entrance).toBe('snap-zoom');
   });
 });

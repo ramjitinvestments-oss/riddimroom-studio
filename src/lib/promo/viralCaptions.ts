@@ -192,12 +192,16 @@ function promoCaptionPlacement(
  * unchanged when nothing matches (photo recipes with no field text
  * staged as items keep their design).
  */
+/** R53 Kinetic Type v2 — the promo field a converted cue came from. */
+export type PromoFieldRole = 'hook' | 'sub' | 'cta';
+
 export function convertPromoTextToCaptions(
   project: Project,
   fieldTexts: string[],
   beats: number[],
   styleId: string = VIRAL_CAPTION_STYLE_ID,
   sizeScale = 1,
+  fieldRoles?: Array<PromoFieldRole | undefined>,
 ): Project {
   const wanted = new Set(fieldTexts.map(normalize).filter(Boolean));
   if (wanted.size === 0) return project;
@@ -227,6 +231,14 @@ export function convertPromoTextToCaptions(
       .filter((b) => b >= win.startTime && b < win.endTime)
       .map((b) => b - win.startTime);
     const placement = promoCaptionPlacement(project, item, win, styleId, sizeScale);
+    // R53 Kinetic Type v2 — role treatment: the cue's field role
+    // (aligned by index with fieldTexts, first normalized match)
+    // picks a kinetic animation kind. These kinds exist ONLY here —
+    // no style hint or editor control produces them. No role (or no
+    // fieldRoles at all) leaves `animation` unset, exactly as before.
+    const role = fieldRoles
+      ? fieldRoles[fieldTexts.findIndex((f) => normalize(f) === normalize(item.text))]
+      : undefined;
     const caption: CaptionTimelineItem = {
       id: generateTimelineId('item'),
       type: 'caption',
@@ -243,6 +255,11 @@ export function convertPromoTextToCaptions(
       source: 'manual',
       editable: true,
     };
+    // caption.words IS wordTimingsForLine's tokenisation of the item
+    // text, so its length is the role rule's word count.
+    if (role === 'hook') caption.animation = caption.words.length <= 2 ? 'slam' : 'stack';
+    else if (role === 'cta') caption.animation = 'pulse';
+    else if (role === 'sub') caption.animation = 'stack';
     if (caption.words.length > 0) next = addItem(next, caption);
   });
   return next;

@@ -77,7 +77,11 @@ function easeOutCubic(t: number): number {
 
 /** Overshoot easing — settles past 1 then back to 1, the "punch/pop" feel. */
 function easeOutBack(t: number): number {
-  const c1 = 1.70158;
+  return easeOutBackWith(t, 1.70158);
+}
+
+/** easeOutBack with a caller-chosen overshoot amplitude (c1): bigger c1 = higher peak past 1, same settle-to-1 shape. */
+function easeOutBackWith(t: number, c1: number): number {
   const c3 = c1 + 1;
   const x = clamp01(t);
   return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
@@ -1736,7 +1740,29 @@ const CAPTION_WORD_POP_SECONDS = 0.18;
 export const CAPTION_EXIT_FADE_SECONDS = 0.25;
 
 /** The transitions-catalog preset whose duration each caption entrance borrows. */
-const CAPTION_ENTER_PRESET: Record<CaptionMotionKind, AnimationPreset> = { fade: 'fade', pop: 'pop', rise: 'fadeup' };
+const CAPTION_ENTER_PRESET: Record<CaptionMotionKind, AnimationPreset> = {
+  fade: 'fade',
+  pop: 'pop',
+  rise: 'fadeup',
+  // R53 Kinetic Type v2 (promo-converted cues only): slam borrows
+  // pop's preset but overrides the duration below; stack's block is a
+  // plain fade (its words are the show); pulse's block enters as pop.
+  slam: 'pop',
+  stack: 'fade',
+  pulse: 'pop',
+};
+
+/** R53 — slam's block entrance settles inside this window (pop's is the 0.35s catalog pop). */
+export const CAPTION_SLAM_ENTER_SECONDS = 0.22;
+/** R53 — a slam word's overshoot/rotation entrance window, from its own start. */
+export const CAPTION_SLAM_WORD_SECONDS = 0.25;
+/** R53 — a stack word's rise+fade entrance window, from its own start. */
+export const CAPTION_STACK_WORD_SECONDS = 0.25;
+/** R53 — how far (in em) a stack word starts below its resting place. */
+export const CAPTION_STACK_RISE_EM = 0.35;
+/** R53 — pulse's single heartbeat window and peak block scale gain. */
+export const CAPTION_PULSE_WINDOW_SECONDS = 0.9;
+export const CAPTION_PULSE_PEAK_GAIN = 0.06;
 
 export interface CaptionPhase {
   opacityMul: number;
@@ -1761,10 +1787,12 @@ export function computeCaptionPhase(
   untilEnd: number,
   cueDurationSeconds: number,
   riseDistancePx: number,
+  pulseStartSeconds?: number,
 ): CaptionPhase {
   const cap = Math.max(0.05, cueDurationSeconds / 3);
   const enterCatalog = findTransitionPreset(CAPTION_ENTER_PRESET[motion])?.defaultDurationSeconds ?? 0.35;
-  const enterDur = Math.min(enterCatalog, cap);
+  // Slam's block entrance is deliberately faster than the catalog pop.
+  const enterDur = motion === 'slam' ? Math.min(CAPTION_SLAM_ENTER_SECONDS, cap) : Math.min(enterCatalog, cap);
   const exitDur = Math.min(CAPTION_EXIT_FADE_SECONDS, cap);
   let opacityMul = 1;
   let scaleMul = 1;
@@ -1772,13 +1800,81 @@ export function computeCaptionPhase(
   if (sinceStart < enterDur) {
     const p = clamp01(sinceStart / enterDur);
     opacityMul = Math.min(opacityMul, easeOutCubic(p));
-    if (motion === 'pop') scaleMul = Math.max(0.85, easeOutBack(p));
+    if (motion === 'pop' || motion === 'pulse') scaleMul = Math.max(0.85, easeOutBack(p));
+    if (motion === 'slam') scaleMul = Math.max(0.85, easeOutBackWith(p, 3.2));
     if (motion === 'rise') offsetYPx = (1 - easeOutCubic(p)) * riseDistancePx;
+  }
+  if (motion === 'pulse') {
+    // ONE heartbeat, starting when the cue's last word lands (the
+    // caller passes that start; without word timings it falls back
+    // to 55% of the cue). The curve is the transitions engine's
+    // heartbeat shape — max(0, sin(p·π·4))·(1−p), a decaying lub-dub
+    // whose raw peak is 0.875 at p=⅛ — normalised so the block's
+    // peak gain is exactly CAPTION_PULSE_PEAK_GAIN, then rest.
+    const pulseStart = pulseStartSeconds ?? cueDurationSeconds * 0.55;
+    if (sinceStart >= pulseStart && sinceStart < pulseStart + CAPTION_PULSE_WINDOW_SECONDS) {
+      const p = (sinceStart - pulseStart) / CAPTION_PULSE_WINDOW_SECONDS;
+      const heartbeat = Math.max(0, Math.sin(p * Math.PI * 4)) * (1 - p);
+      scaleMul *= 1 + (heartbeat / 0.875) * CAPTION_PULSE_PEAK_GAIN;
+    }
   }
   if (untilEnd < exitDur) {
     opacityMul = Math.min(opacityMul, easeOutCubic(clamp01(untilEnd / exitDur)));
   }
   return { opacityMul, scaleMul, offsetYPx };
+}
+
+export interface CaptionWordPhase {
+  visible: boolean;
+  scale: number;
+  rotationDeg: number;
+  offsetYEm: number;
+  opacity: number;
+}
+
+const CAPTION_WORD_IDENTITY: CaptionWordPhase = { visible: true, scale: 1, rotationDeg: 0, offsetYEm: 0, opacity: 1 };
+
+/**
+ * R53 Kinetic Type v2 — one word's entrance phase inside a slam or
+ * stack cue, as a pure function of the cue-relative time. Words are
+ * NOT drawn before their own start (they land one by one — the
+ * visible difference from the karaoke path, whose words are always
+ * all on screen). Every other kind returns the identity: the caller
+ * only consults this for 'slam'/'stack', so the existing kinds'
+ * per-word rendering is untouched.
+ *
+ * - slam: the word lands with an overshoot scale (the word-pop's
+ *   easeOutBack, larger amplitude) plus a small rotation that
+ *   alternates by word index (+2°, −2°, 0°) and decays to flat over
+ *   CAPTION_SLAM_WORD_SECONDS.
+ * - stack: the word rises CAPTION_STACK_RISE_EM em into place while
+ *   fading in over CAPTION_STACK_WORD_SECONDS (easeOutCubic).
+ */
+export function computeCaptionWordPhase(
+  kind: CaptionMotionKind,
+  wordStart: number,
+  relativeTime: number,
+  wordIndex: number,
+): CaptionWordPhase {
+  if (kind !== 'slam' && kind !== 'stack') return CAPTION_WORD_IDENTITY;
+  if (relativeTime < wordStart) return { ...CAPTION_WORD_IDENTITY, visible: false, opacity: 0 };
+  const age = relativeTime - wordStart;
+  if (kind === 'slam') {
+    if (age >= CAPTION_SLAM_WORD_SECONDS) return CAPTION_WORD_IDENTITY;
+    const p = clamp01(age / CAPTION_SLAM_WORD_SECONDS);
+    const rotationPattern = [2, -2, 0];
+    return {
+      visible: true,
+      scale: Math.max(0.8, easeOutBackWith(p, 2.6)),
+      rotationDeg: rotationPattern[Math.abs(wordIndex) % 3] * (1 - p),
+      offsetYEm: 0,
+      opacity: 1,
+    };
+  }
+  // stack
+  if (age >= CAPTION_STACK_WORD_SECONDS) return CAPTION_WORD_IDENTITY;
+  const e = easeOutCubic(clamp01(age / CAPTION_STACK_WORD_SECONDS));
+  return { visible: true, scale: 1, rotationDeg: 0, offsetYEm: (1 - e) * CAPTION_STACK_RISE_EM, opacity: e };
 }
 
 interface CaptionLine {
@@ -1902,7 +1998,16 @@ function drawCaptionItem(
   const motion = resolveCaptionMotion(item);
   if (motion) {
     const cueDuration = Math.max(0, item.endTime - item.startTime);
-    const phase = computeCaptionPhase(motion, relativeTime, cueDuration - relativeTime, cueDuration, fontPx * 0.6);
+    const phase = computeCaptionPhase(
+      motion,
+      relativeTime,
+      cueDuration - relativeTime,
+      cueDuration,
+      fontPx * 0.6,
+      // Pulse's heartbeat starts when the last word lands; the phase
+      // function falls back to 55% of the cue when there are no words.
+      item.words.length > 0 ? item.words[item.words.length - 1].start : undefined,
+    );
     if (phase.opacityMul < 1 || phase.scaleMul !== 1 || phase.offsetYPx !== 0) {
       const blockCenterY = (firstLineCenterY + lastLineCenterY) / 2;
       ctx.translate(centerX, blockCenterY);
@@ -1932,10 +2037,29 @@ function drawCaptionItem(
       const width = line.widths[wordIndexInLine];
       const x = cursorX + width / 2;
 
+      // R53 Kinetic Type v2 — slam/stack words land one by one at
+      // their own starts (invisible before), with their own entrance
+      // phase. Only the two new kinds consult this; every other kind
+      // keeps the karaoke path below byte-for-byte. A cue with no
+      // word timings never reaches here (no words to draw), so slam
+      // degrades to its block entrance alone.
+      const wordPhase =
+        motion === 'slam' || motion === 'stack'
+          ? computeCaptionWordPhase(motion, item.words[wordIndex].start, relativeTime, wordIndex)
+          : null;
+      if (wordPhase && !wordPhase.visible) {
+        cursorX += width + spaceWidth;
+        return;
+      }
+
       // Premium "punch" — the word that just became active pops in with a
       // brief overshoot scale rather than a flat highlight swap.
+      // (For slam/stack the word phase's own scale replaces it — the
+      // slam entrance IS the word-pop, extended.)
       let scaleMul = 1;
-      if (isActive) {
+      if (wordPhase) {
+        scaleMul = wordPhase.scale;
+      } else if (isActive) {
         const sinceWordStart = relativeTime - item.words[wordIndex].start;
         if (sinceWordStart >= 0 && sinceWordStart < CAPTION_WORD_POP_SECONDS) {
           scaleMul = Math.max(0.8, easeOutBack(clamp01(sinceWordStart / CAPTION_WORD_POP_SECONDS)));
@@ -1943,7 +2067,9 @@ function drawCaptionItem(
       }
 
       ctx.save();
-      ctx.translate(x, centerY);
+      ctx.translate(x, centerY + (wordPhase ? wordPhase.offsetYEm * fontPx : 0));
+      if (wordPhase && wordPhase.rotationDeg !== 0) ctx.rotate((wordPhase.rotationDeg * Math.PI) / 180);
+      if (wordPhase && wordPhase.opacity < 1) ctx.globalAlpha *= wordPhase.opacity;
       if (scaleMul !== 1) ctx.scale(scaleMul, scaleMul);
       if (style.strokeColor && style.strokeColor !== 'transparent' && style.strokeWidth > 0) {
         ctx.lineWidth = style.strokeWidth * (fontPx / style.fontSize);

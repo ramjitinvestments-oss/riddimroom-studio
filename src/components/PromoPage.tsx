@@ -9,6 +9,7 @@ import {
   buildNewsflashProject, buildSlamProject, buildStackProject, buildVersusProject,
   PROMO_SKINS, type PromoRecipeId, type PromoSkinId, type PromoTexts, type SliceInput,
 } from '../lib/promo/recipes';
+import { pulseFromBeatGrid, syntheticPulseForSkin, type PulseMap } from '../lib/promo/pulse';
 import { ASPECT_RATIO_OPTIONS } from '../lib/aspectRatios';
 import { createDefaultProject, createProject, saveProject } from '../lib/projects/persistence';
 import { uploadMediaFile } from '../lib/media/upload';
@@ -1198,7 +1199,25 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
         sub: safeTexts.sub?.trim() || undefined,
         font: fontFamily,
       };
-      const buildOpts = { duration, fit, skin };
+      // R53 PULSE: one beat grid runs the whole promo — slice
+      // landings, zooms, sweeps and word-pops all land on it. With
+      // the user's own track the grid is the track's, shifted by
+      // the music start the build will apply (predicted here with
+      // applyMusicStart's own conditions; the caption conversion
+      // below still uses the actually-applied shift). Silent, the
+      // grid is synthetic at the skin's tempo — the film still
+      // pulses, muted.
+      let pulse: PulseMap = syntheticPulseForSkin(skin, duration);
+      if (musicOn && ownTrack) {
+        const early = await analyzeTrackFile(ownTrack, duration);
+        if (early && early.bpm > 0 && early.beats.length > 0) {
+          const plannedStart = musicStart ?? (hookTrim ? early.hook : 0);
+          const probed = await probeAudioDurationSeconds(ownTrack);
+          const willApply = plannedStart > 0.25 && !!probed && probed >= plannedStart + duration;
+          pulse = pulseFromBeatGrid(early, willApply ? plannedStart : 0, duration) ?? pulse;
+        }
+      }
+      const buildOpts = { duration, fit, skin, pulse };
       setStatus('Creating your project…');
       let project = await createProject(uid, `Viral Promo — ${base}`, ratio.canvasWidth, ratio.canvasHeight, {
         watermarkEnabled: tier !== 'lifetime',
@@ -1313,13 +1332,20 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
         appliedHook = trimmed.applied;
       }
       if (captionMode === 'words') {
-        const beats = (trackAnalysis?.beats ?? []).map((b) => b - appliedHook).filter((b) => b >= 0);
+        // With a real track the words ride its grid at the actually
+        // applied shift; silent, they ride the same pulse the
+        // recipes were built on (R53 — before, silent word timings
+        // split evenly and nothing agreed with anything).
+        const beats = trackFile
+          ? (trackAnalysis?.beats ?? []).map((b) => b - appliedHook).filter((b) => b >= 0)
+          : pulse.beats;
         project = convertPromoTextToCaptions(
           project,
           [cleanTexts.hook1 ?? '', cleanTexts.hook2 ?? '', cleanTexts.sub ?? '', cleanTexts.cta ?? ''],
           beats,
           undefined,
           CAPTION_SIZE_TIERS[captionSize],
+          ['hook', 'hook', 'sub', 'cta'],
         );
       }
 
@@ -1534,6 +1560,18 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
 
       const readout = lastReadoutRef.current;
       const trackAnalysis = campaignTrackFile ? await analyzeTrackFile(campaignTrackFile, duration) : null;
+      // R53 PULSE: the whole set shares one grid (same rule as the
+      // single build — the track's grid at the predicted applied
+      // shift, else a synthetic grid at the skin's tempo).
+      let campaignPulse: PulseMap = syntheticPulseForSkin(skin, duration);
+      if (trackAnalysis && trackAnalysis.bpm > 0 && trackAnalysis.beats.length > 0) {
+        const plannedStart = musicStart ?? (hookTrim ? trackAnalysis.hook : 0);
+        const willApply =
+          plannedStart > 0.25 &&
+          !!musicAsset?.durationSeconds &&
+          musicAsset.durationSeconds >= plannedStart + duration;
+        campaignPulse = pulseFromBeatGrid(trackAnalysis, willApply ? plannedStart : 0, duration) ?? campaignPulse;
+      }
       const built: Array<{ entry: CampaignResult; project: Project }> = [];
       for (const piece of plan.pieces) {
         if (controller.signal.aborted) break;
@@ -1542,7 +1580,7 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
         let project = await createProject(uid, `Viral Promo — ${base} (${piece.label})`, ratio.canvasWidth, ratio.canvasHeight, {
           watermarkEnabled: tier !== 'lifetime',
         });
-        const opts = { duration, fit, skin };
+        const opts = { duration, fit, skin, pulse: campaignPulse };
         switch (piece.recipe) {
           case 'slam':
           case 'spin-slam':
@@ -1588,13 +1626,16 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
           appliedHook = trimmed.applied;
         }
         if (captionMode === 'words') {
-          const beats = (trackAnalysis?.beats ?? []).map((b) => b - appliedHook).filter((b) => b >= 0);
+          const beats = campaignTrackFile
+            ? (trackAnalysis?.beats ?? []).map((b) => b - appliedHook).filter((b) => b >= 0)
+            : campaignPulse.beats;
           project = convertPromoTextToCaptions(
             project,
             [piece.texts.hook1 ?? '', piece.texts.hook2 ?? '', piece.texts.sub ?? '', piece.texts.cta ?? ''],
             beats,
             undefined,
             CAPTION_SIZE_TIERS[captionSize],
+            ['hook', 'hook', 'sub', 'cta'],
           );
         }
         await saveProject(project);

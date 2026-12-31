@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { captionMotionForStyleHint, captionMotionSelection, resolveCaptionMotion, setAllCaptionMotion } from './motion';
-import { getCaptionStyle } from './styles';
+import { CAPTION_STYLES, getCaptionStyle } from './styles';
 import { createDefaultProject } from '../projects/persistence';
 import { addItem, generateTimelineId, getTracksByType } from '../timeline/utils';
 import type { CaptionTimelineItem, Project } from '../../types/timeline';
@@ -60,6 +60,29 @@ describe('resolveCaptionMotion — override wins, style decides by default, off 
     expect(resolveCaptionMotion(caption(project, { animation: 'fade' }))).toBe('fade');
     expect(resolveCaptionMotion(caption(project, { animation: 'rise' }))).toBe('rise');
     expect(resolveCaptionMotion(caption(project, { animation: 'off' }))).toBeNull();
+  });
+
+  it('R53: the kinetic kinds pass through resolveCaptionMotion from item.animation', () => {
+    expect(resolveCaptionMotion(caption(project, { animation: 'slam' }))).toBe('slam');
+    expect(resolveCaptionMotion(caption(project, { animation: 'stack' }))).toBe('stack');
+    expect(resolveCaptionMotion(caption(project, { animation: 'pulse' }))).toBe('pulse');
+  });
+
+  it('R53: no style hint ever resolves to a kinetic kind (editor captions unchanged)', () => {
+    for (const style of CAPTION_STYLES) {
+      expect(['fade', 'pop', 'rise']).toContain(captionMotionForStyleHint(style.animation));
+    }
+    for (const hint of ['slam', 'stack', 'pulse', 'kinetic']) {
+      expect(['fade', 'pop', 'rise']).toContain(captionMotionForStyleHint(hint));
+    }
+  });
+
+  it('R53: selection reports a lone kinetic override honestly, and mixed beside another kind', () => {
+    let p = createDefaultProject('KineticSel');
+    p = addItem(p, caption(p, { animation: 'slam' }));
+    expect(captionMotionSelection(p)).toBe('slam');
+    p = addItem(p, caption(p, { startTime: 4, endTime: 7, animation: 'fade' }));
+    expect(captionMotionSelection(p)).toBe('mixed');
   });
 });
 

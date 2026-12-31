@@ -23,6 +23,8 @@ import { dealTreatments } from './deck';
 import { addTextItem } from '../timeline/insert';
 import { getGradePreset } from '../grades';
 import type { Band } from './analyze';
+import type { PulseMap } from './pulse';
+import { firstEventAtOrAfter, pickEvents, snapNearest } from './pulse';
 
 export type PromoRecipeId =
   | 'kinetic-build' | 'logo-build' | 'slam' | 'spin-slam'
@@ -55,6 +57,10 @@ export interface PromoBuildOpts {
   skin?: PromoSkinId;
   /** Extra photos for the photo-cut montage in single-art recipes. */
   extras?: MediaAsset[];
+  /** R53 Pulse Director grid (src/lib/promo/pulse.ts). When absent,
+      builders keep their legacy fixed-fraction timing, except the
+      Lever-3 slice repair in Kinetic, which always applies. */
+  pulse?: PulseMap;
 }
 
 export interface PromoTexts {
@@ -203,11 +209,13 @@ function usableBottomBand(band?: ArtBand): ArtBand | undefined {
   return band && 1 - band.bottom >= 0.06 ? band : undefined;
 }
 
-function addHookTexts(project: Project, texts: PromoTexts, accent: string, until: number, band?: ArtBand): Project {
+function addHookTexts(project: Project, texts: PromoTexts, accent: string, until: number, band?: ArtBand, pulse?: PulseMap): Project {
   let next = project;
   const top = usableTopBand(band);
   const H = project.canvasHeight;
   const both = !!(texts.hook1 && texts.hook2);
+  const hook1At = pulse ? firstEventAtOrAfter(pulse, 0.2) : 0.25;
+  const hook2At = pulse ? firstEventAtOrAfter(pulse, hook1At + 0.35) : 0.85;
   // R51: with a known art band, the hooks sit inside the clear top
   // letterbox band, sized to fit it — the old fixed y=16.5% line
   // landed inside the art on any flyer taller than the frame's top
@@ -215,14 +223,14 @@ function addHookTexts(project: Project, texts: PromoTexts, accent: string, until
   const font = top ? Math.max(38, Math.min(92, (top.top * H) / (both ? 2.6 : 1.5))) : 92;
   if (texts.hook1) {
     next = addTextItem(next, {
-      text: texts.hook1, atTime: 0.25, durationSeconds: Math.min(1.9, Math.max(0.8, until)),
+      text: texts.hook1, atTime: hook1At, durationSeconds: Math.min(1.9, Math.max(0.8, until)),
       role: 'title', fontSize: font, color: '#ffffff',
       position: { x: 50, y: top ? top.top * (both ? 40 : 50) : 9 }, font: texts.font,
     });
   }
   if (texts.hook2) {
     next = addTextItem(next, {
-      text: texts.hook2, atTime: 0.85, durationSeconds: Math.min(1.9, Math.max(0.8, until)),
+      text: texts.hook2, atTime: hook2At, durationSeconds: Math.min(1.9, Math.max(0.8, until)),
       role: 'title', fontSize: font, color: accent,
       position: { x: 50, y: top ? top.top * 76 : 16.5 }, font: texts.font,
     });
@@ -230,8 +238,10 @@ function addHookTexts(project: Project, texts: PromoTexts, accent: string, until
   return next;
 }
 
-function addCtaTexts(project: Project, texts: PromoTexts, accent: string, from: number, duration: number, band?: ArtBand): Project {
+function addCtaTexts(project: Project, texts: PromoTexts, accent: string, fromIn: number, duration: number, band?: ArtBand, pulse?: PulseMap): Project {
   let next = project;
+  const from = pulse ? firstEventAtOrAfter(pulse, fromIn) : fromIn;
+  const subAt = pulse ? firstEventAtOrAfter(pulse, from + 0.5) : from + 0.55;
   const bottom = usableBottomBand(band);
   const H = project.canvasHeight;
   const bandPx = bottom ? (1 - bottom.bottom) * H : 0;
@@ -249,7 +259,7 @@ function addCtaTexts(project: Project, texts: PromoTexts, accent: string, from: 
   }
   if (texts.sub) {
     next = addTextItem(next, {
-      text: texts.sub, atTime: from + 0.55, durationSeconds: Math.max(0.5, duration - from - 0.55),
+      text: texts.sub, atTime: subAt, durationSeconds: Math.max(0.5, duration - subAt),
       role: 'overlay', fontSize: subFont, color: accent,
       position: { x: 50, y: bottom ? (bottom.bottom + (1 - bottom.bottom) * 0.72) * 100 : 89.5 }, font: texts.font,
     });
@@ -272,6 +282,7 @@ function addPhotoCuts(
   to: number,
   skin: SkinResolved,
   zBase: number,
+  pulse?: PulseMap,
 ): Project {
   let next = project;
   const windowSeconds = to - from;
@@ -279,10 +290,26 @@ function addPhotoCuts(
   const usable = extras.slice(0, Math.max(1, Math.floor(windowSeconds / 0.7)));
   const seg = windowSeconds / usable.length;
   const dealt = dealTreatments(usable.length);
+  // R53: with a pulse, internal cut boundaries snap to the grid —
+  // but a snap that would crowd the previous boundary (<0.5s) or
+  // cross the next one is refused and the unsnapped boundary stays.
+  const boundaries: number[] = [from];
+  for (let i = 1; i < usable.length; i++) {
+    const raw = from + i * seg;
+    let boundary = raw;
+    if (pulse) {
+      const snapped = snapNearest(pulse, raw);
+      const prev = boundaries[i - 1];
+      const nextRaw = i + 1 < usable.length ? from + (i + 1) * seg : to;
+      if (snapped - prev >= 0.5 && snapped < nextRaw && snapped > prev) boundary = snapped;
+    }
+    boundaries.push(boundary);
+  }
+  boundaries.push(to);
   usable.forEach((asset, i) => {
     const cover = artRect(next, asset, 'fill');
     next = addItem(next, imageItem(next, trackId, asset, cover, {
-      startTime: from + i * seg, endTime: from + (i + 1) * seg, zIndex: zBase + i,
+      startTime: boundaries[i], endTime: boundaries[i + 1], zIndex: zBase + i,
       animation: { entrance: dealt[i].entrance, intensity: skin.energy },
       motion: { ...dealt[i].drift, intensity: skin.energy },
       fade: { fadeInDuration: 0.1, fadeOutDuration: 0 }, colorGrade: skin.grade,
@@ -312,40 +339,71 @@ export function buildKineticProject(
   const topPx = rect.cy * (H / 100) - rect.heightPx / 2;
 
   const buildEnd = D * 0.6;
-  // R51 OPEN BRIGHT: the plate IS the picture — the full art at
-  // full brightness from frame 0 (it used to sit at 0.35 opacity
-  // under slices that only started landing at 1s, so the film
-  // opened on a dimmed ghost of the flyer for its first ~2s).
-  // The build now reads as the slices settling onto the complete
-  // picture. The plate hands over at buildEnd; the card phase gets
-  // its own blurred backdrop below.
-  next = addItem(next, imageItem(next, trackId, art, rect, {
-    startTime: 0, endTime: buildEnd, zIndex: 1, colorGrade: skin.grade,
-  }));
-
+  const pulse = opts?.pulse;
   const stagger = 0.32 / skin.energy;
+  // R53 Lever 1: slice landings land on the pulse grid when one is
+  // supplied (pickEvents follows the energy curve); otherwise the
+  // legacy stagger stands.
+  const landings = pulse
+    ? pickEvents(pulse, 0, buildEnd, slices.length)
+    : slices.map((_, i) => i * stagger);
+  const lockTime = landings.length ? landings[landings.length - 1] : 0;
+
+  if (slices.length > 0) {
+    // R53 Lever 3 (always): the item under travelling slices is NO
+    // LONGER the sharp plate — a slice mid-entrance printed its
+    // lines displaced over the identical sharp lines beneath it
+    // (the R52 ghosting). The stage is the blurred cover fill (no
+    // legible text to collide with) at full opacity, so frame 0
+    // stays bright picture per the R51 law; the sharp full art
+    // exists exactly once, appearing at build-lock with a flash.
+    const stageRect = artRect(next, art, 'fill');
+    next = addItem(next, imageItem(next, trackId, art, stageRect, {
+      startTime: 0, endTime: buildEnd, zIndex: 1, opacity: 1, backdropBlur: true, colorGrade: skin.grade,
+    }));
+    next = addItem(next, imageItem(next, trackId, art, rect, {
+      startTime: lockTime, endTime: buildEnd, zIndex: 40,
+      animation: { entrance: 'flash', intensity: Math.min(1.5, skin.energy) },
+      colorGrade: skin.grade,
+    }));
+  } else {
+    // No slices: today's single sharp plate 0→buildEnd (no stage, no flash).
+    next = addItem(next, imageItem(next, trackId, art, rect, {
+      startTime: 0, endTime: buildEnd, zIndex: 1, colorGrade: skin.grade,
+    }));
+  }
+
   const sliceDeck = dealTreatments(slices.length);
   slices.forEach((slice, i) => {
     const bandCenterYPx = topPx + ((slice.band.y0 + slice.band.y1) / 2) * rect.heightPx;
     const bandRect = rectFor(next, slice.asset, rect.widthPx, W / 2, bandCenterYPx);
     next = addItem(next, imageItem(next, trackId, slice.asset, bandRect, {
-      startTime: i * stagger, endTime: buildEnd, zIndex: 10 + i,
+      startTime: landings[i] ?? i * stagger, endTime: buildEnd, zIndex: 10 + i,
       animation: { entrance: sliceDeck[i].entrance, intensity: skin.energy },
       colorGrade: skin.grade,
     }));
   });
 
-  next = addItem(next, imageItem(next, trackId, art, rect, {
-    startTime: D * 0.4, endTime: buildEnd, zIndex: 40,
-    motion: { type: 'light-sweep', intensity: Math.min(2, 1.2 * skin.energy) }, colorGrade: skin.grade,
-  }));
+  if (slices.length > 0 || pulse) {
+    // R53 Lever 5: the light-sweep is demoted from middle-carrier to
+    // a short accent on the build-lock, crossing the locked plate.
+    next = addItem(next, imageItem(next, trackId, art, rect, {
+      startTime: lockTime, endTime: Math.min(buildEnd, lockTime + 1.1), zIndex: 41,
+      motion: { type: 'light-sweep', intensity: Math.min(2, 1.2 * skin.energy) }, colorGrade: skin.grade,
+    }));
+  } else {
+    next = addItem(next, imageItem(next, trackId, art, rect, {
+      startTime: D * 0.4, endTime: buildEnd, zIndex: 40,
+      motion: { type: 'light-sweep', intensity: Math.min(2, 1.2 * skin.energy) }, colorGrade: skin.grade,
+    }));
+  }
 
   const extras = opts?.extras ?? [];
   const cutsWindow = extras.length > 0 ? D * 0.2 : 0;
   const cardStart = buildEnd + cutsWindow;
   if (extras.length > 0) {
     next = withAssets(next, extras);
-    next = addPhotoCuts(next, trackId, extras, buildEnd, cardStart, skin, 45);
+    next = addPhotoCuts(next, trackId, extras, buildEnd, cardStart, skin, 45, pulse);
   }
   // R51: the card phase sits on a BLURRED cover fill of the art
   // (backdropBlur) — the old sharp plate stayed on behind the card
@@ -360,12 +418,14 @@ export function buildKineticProject(
   const cardRect = clampRectHeight(next, art, rectFor(next, art, W * 0.8, W / 2, H * 0.42), H * 0.8);
   next = addItem(next, imageItem(next, trackId, art, cardRect, {
     startTime: cardStart, endTime: D, zIndex: 50,
+    // R53 Lever 5: the card hit is a snap-zoom hit, not a plain appear.
+    animation: { entrance: 'snap-zoom', intensity: skin.energy },
     colorGrade: skin.grade,
     endTransform: { position: { x: cardRect.cx, y: cardRect.cy }, scale: cardRect.scale * 1.03, opacity: 1, eased: true },
   }));
 
-  next = addHookTexts(next, texts, skin.accent, D * 0.2, bandOf(next, rect));
-  next = addCtaTexts(next, texts, skin.accent, cardStart + 0.15, D, bandOf(next, cardRect));
+  next = addHookTexts(next, texts, skin.accent, D * 0.2, bandOf(next, rect), pulse);
+  next = addCtaTexts(next, texts, skin.accent, cardStart + 0.15, D, bandOf(next, cardRect), pulse);
   return next;
 }
 
@@ -466,7 +526,8 @@ export function buildSlamProject(
   const trackId = imageTrackId(project);
   let next = withAssets(project, [art]);
   const cover = artRect(next, art, opts?.fit ?? 'fit');
-  const split = D * 0.62;
+  const pulse = opts?.pulse;
+  const split = pulse ? Math.min(D - 1, Math.max(1, snapNearest(pulse, D * 0.62))) : D * 0.62;
   const spin = opts?.variant === 'spin';
 
   const extras = opts?.extras ?? [];
@@ -480,16 +541,18 @@ export function buildSlamProject(
     endTransform: { position: { x: cover.cx, y: cover.cy }, scale: cover.scale * 1.1, opacity: 1, eased: true },
   }));
   if (extras.length > 0) {
-    next = addPhotoCuts(next, trackId, extras, heroEnd, split, skin, 12);
+    next = addPhotoCuts(next, trackId, extras, heroEnd, split, skin, 12, pulse);
   }
   next = addItem(next, imageItem(next, trackId, art, { ...cover, scale: cover.scale * 0.97 }, {
     startTime: split, endTime: D, zIndex: 11,
     motion: { type: 'vignette', intensity: 1 },
-    fade: { fadeInDuration: 0.25, fadeOutDuration: 0 }, colorGrade: skin.grade,
+    // R53 Lever 5: the phase change is a flash hit, not a fade-in.
+    animation: { entrance: 'flash', intensity: skin.energy },
+    fade: { fadeInDuration: 0, fadeOutDuration: 0 }, colorGrade: skin.grade,
   }));
 
-  next = addHookTexts(next, texts, skin.accent, D * 0.2, bandOf(next, cover));
-  next = addCtaTexts(next, texts, skin.accent, split + 0.2, D, bandOf(next, cover));
+  next = addHookTexts(next, texts, skin.accent, D * 0.2, bandOf(next, cover), pulse);
+  next = addCtaTexts(next, texts, skin.accent, split + 0.2, D, bandOf(next, cover), pulse);
   return next;
 }
 
@@ -514,27 +577,31 @@ export function buildCountdownProject(
     motion: { type: 'punch-zoom', intensity: skin.energy }, colorGrade: skin.grade,
   }));
 
-  const countEnd = D * 0.55;
-  const step = countEnd / 3;
+  const pulse = opts?.pulse;
+  const t0 = pulse ? firstEventAtOrAfter(pulse, 0.3) : 0.3;
+  const beatsPerNumber = pulse ? (Math.floor((D * 0.55) / pulse.period) >= 6 ? 2 : 1) : 0;
+  const step = pulse ? beatsPerNumber * pulse.period : (D * 0.55) / 3;
+  const countEnd = t0 + 3 * step;
   const cdExtras = opts?.extras ?? [];
   if (cdExtras.length > 0) {
     next = withAssets(next, cdExtras);
-    next = addPhotoCuts(next, trackId, cdExtras, 0.3, countEnd + (D - countEnd) * 0.3, skin, 12);
+    next = addPhotoCuts(next, trackId, cdExtras, 0.3, countEnd + (D - countEnd) * 0.3, skin, 12, pulse);
   }
   ['3', '2', '1'].forEach((n, i) => {
     next = addTextItem(next, {
-      text: n, atTime: 0.3 + i * step, durationSeconds: step,
+      text: n, atTime: t0 + i * step, durationSeconds: step,
       role: 'title', fontSize: 320, color: i === 2 ? skin.accent : '#ffffff',
       position: { x: 50, y: 44 },
     });
   });
   if (texts.hook1) {
+    const hookAt = pulse ? firstEventAtOrAfter(pulse, countEnd) : countEnd + 0.1;
     next = addTextItem(next, {
-      text: texts.hook1, atTime: countEnd + 0.1, durationSeconds: D - countEnd - 0.1,
+      text: texts.hook1, atTime: hookAt, durationSeconds: Math.max(0.5, D - hookAt),
       role: 'title', fontSize: 96, color: '#ffffff', position: { x: 50, y: 30 }, font: texts.font,
     });
   }
-  next = addCtaTexts(next, texts, skin.accent, countEnd + 0.3, D, bandOf(next, rect));
+  next = addCtaTexts(next, texts, skin.accent, countEnd + 0.3, D, bandOf(next, rect), pulse);
   return next;
 }
 
@@ -563,19 +630,22 @@ export function buildNewsflashProject(
     animation: { entrance: 'glitch', intensity: skin.energy },
     motion: { type: 'light-sweep', intensity: 0.8 }, colorGrade: skin.grade,
   }));
+  const pulse = opts?.pulse;
+  const hook1At = pulse ? firstEventAtOrAfter(pulse, 0.2) : 0.2;
+  const hook2At = pulse ? firstEventAtOrAfter(pulse, 0.7) : 0.7;
   if (texts.hook1) {
     next = addTextItem(next, {
-      text: texts.hook1, atTime: 0.2, durationSeconds: D - 0.2,
+      text: texts.hook1, atTime: hook1At, durationSeconds: D - hook1At,
       role: 'title', fontSize: 84, color: '#ffffff', position: { x: 50, y: 10 },
     });
   }
   if (texts.hook2) {
     next = addTextItem(next, {
-      text: texts.hook2, atTime: 0.7, durationSeconds: D - 0.7,
+      text: texts.hook2, atTime: hook2At, durationSeconds: D - hook2At,
       role: 'title', fontSize: 58, color: skin.accent, position: { x: 50, y: 74 },
     });
   }
-  next = addCtaTexts(next, texts, skin.accent, 1.2, D, bandOf(next, rect));
+  next = addCtaTexts(next, texts, skin.accent, 1.2, D, bandOf(next, rect), pulse);
   return next;
 }
 

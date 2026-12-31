@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { CAPTION_EXIT_FADE_SECONDS, computeCaptionPhase, drawFrame, type FrameAssets } from './compositor';
+import {
+  CAPTION_EXIT_FADE_SECONDS, CAPTION_PULSE_WINDOW_SECONDS, CAPTION_SLAM_ENTER_SECONDS,
+  computeCaptionPhase, computeCaptionWordPhase, drawFrame, type FrameAssets,
+} from './compositor';
 import { createDefaultProject } from '../projects/persistence';
 import { addItem, generateTimelineId, getTracksByType } from '../timeline/utils';
 import type { CaptionTimelineItem, Project } from '../../types/timeline';
@@ -147,6 +150,107 @@ describe('computeCaptionPhase — the pure cue phase function', () => {
     expect(computeCaptionPhase('fade', 0.05, 0.25, 0.3, 30).opacityMul).toBeCloseTo(0.875, 3);
     // And the exit likewise: at 0.05s left on a 0.3s cue the fade is at its midpoint.
     expect(computeCaptionPhase('fade', 0.25, 0.05, 0.3, 30).opacityMul).toBeCloseTo(0.875, 3);
+  });
+});
+
+describe('R53 Kinetic Type v2 — slam / stack / pulse phases', () => {
+  const peakScale = (kind: 'pop' | 'slam', dur: number) => {
+    let peak = 0;
+    for (let t = 0; t <= dur; t += 0.005) peak = Math.max(peak, computeCaptionPhase(kind, t, 3 - t, 3, 30).scaleMul);
+    return peak;
+  };
+
+  it("slam's block overshoot peaks higher than pop's and settles within ~0.22s", () => {
+    expect(peakScale('slam', CAPTION_SLAM_ENTER_SECONDS)).toBeGreaterThan(peakScale('pop', 0.35));
+    expect(computeCaptionPhase('slam', CAPTION_SLAM_ENTER_SECONDS, 3 - CAPTION_SLAM_ENTER_SECONDS, 3, 30).scaleMul).toBe(1);
+    expect(computeCaptionPhase('slam', 1.5, 1.5, 3, 30)).toEqual({ opacityMul: 1, scaleMul: 1, offsetYPx: 0 });
+  });
+
+  it("stack's block entrance is a plain fade — no scale, no offset", () => {
+    const mid = computeCaptionPhase('stack', 0.225, 2.775, 3, 30);
+    expect(mid.scaleMul).toBe(1);
+    expect(mid.offsetYPx).toBe(0);
+    expect(mid.opacityMul).toBeCloseTo(0.875, 3); // same easeOutCubic midpoint as fade
+    expect(computeCaptionPhase('stack', 1.5, 1.5, 3, 30)).toEqual({ opacityMul: 1, scaleMul: 1, offsetYPx: 0 });
+  });
+
+  it('pulse enters as pop, heartbeats once when the last word lands, then rests', () => {
+    // Entrance = pop's curve.
+    expect(computeCaptionPhase('pulse', 0.175, 2.825, 3, 30).scaleMul).toBeCloseTo(
+      computeCaptionPhase('pop', 0.175, 2.825, 3, 30).scaleMul, 6);
+    const start = 1.2; // last word lands at 1.2s into a 3s cue
+    expect(computeCaptionPhase('pulse', start - 0.01, 3 - (start - 0.01), 3, 30, start).scaleMul).toBe(1);
+    expect(computeCaptionPhase('pulse', start, 3 - start, 3, 30, start).scaleMul).toBe(1);
+    // Peak of the lub-dub: +6% at ⅛ through the window.
+    const peakT = start + CAPTION_PULSE_WINDOW_SECONDS * 0.125;
+    expect(computeCaptionPhase('pulse', peakT, 3 - peakT, 3, 30, start).scaleMul).toBeCloseTo(1.06, 3);
+    // The second bump is smaller (one heartbeat, decaying) and after
+    // the window the block rests at exactly 1 for good.
+    let maxAfterPeak = 0;
+    for (let t = peakT + 0.01; t < start + CAPTION_PULSE_WINDOW_SECONDS; t += 0.005) {
+      maxAfterPeak = Math.max(maxAfterPeak, computeCaptionPhase('pulse', t, 3 - t, 3, 30, start).scaleMul);
+    }
+    expect(maxAfterPeak).toBeLessThan(1.06);
+    expect(computeCaptionPhase('pulse', start + CAPTION_PULSE_WINDOW_SECONDS, 3 - (start + CAPTION_PULSE_WINDOW_SECONDS), 3, 30, start).scaleMul).toBe(1);
+    expect(computeCaptionPhase('pulse', 2.9, 0.1, 3, 30, start).scaleMul).toBe(1);
+    // No word timings → the pulse falls back to 55% of the cue.
+    const fb = 3 * 0.55 + CAPTION_PULSE_WINDOW_SECONDS * 0.125;
+    expect(computeCaptionPhase('pulse', fb, 3 - fb, 3, 30).scaleMul).toBeCloseTo(1.06, 3);
+    // Deterministic at a fixed t.
+    expect(computeCaptionPhase('pulse', peakT, 3 - peakT, 3, 30, start))
+      .toEqual(computeCaptionPhase('pulse', peakT, 3 - peakT, 3, 30, start));
+  });
+
+  it('slam words are invisible before their start, then land with overshoot + alternating rotation', () => {
+    expect(computeCaptionWordPhase('slam', 1.5, 1.49, 0).visible).toBe(false);
+    expect(computeCaptionWordPhase('slam', 1.5, 0, 0).visible).toBe(false);
+    const land0 = computeCaptionWordPhase('slam', 1.5, 1.5 + 0.125, 0); // halfway through the 0.25s window
+    expect(land0.visible).toBe(true);
+    expect(land0.scale).toBeGreaterThan(1); // overshoot
+    expect(land0.rotationDeg).toBeCloseTo(1, 3); // +2° decaying
+    expect(computeCaptionWordPhase('slam', 1.5, 1.5 + 0.125, 1).rotationDeg).toBeCloseTo(-1, 3);
+    expect(computeCaptionWordPhase('slam', 1.5, 1.5 + 0.125, 2).rotationDeg).toBe(0);
+    expect(computeCaptionWordPhase('slam', 1.5, 1.5 + 0.25, 0)).toEqual(
+      { visible: true, scale: 1, rotationDeg: 0, offsetYEm: 0, opacity: 1 });
+  });
+
+  it('stack words are invisible before their start, then rise 0.35em while fading in', () => {
+    expect(computeCaptionWordPhase('stack', 1, 0.99, 0).visible).toBe(false);
+    const mid = computeCaptionWordPhase('stack', 1, 1.125, 0); // halfway: easeOutCubic(0.5)=0.875
+    expect(mid.visible).toBe(true);
+    expect(mid.opacity).toBeCloseTo(0.875, 3);
+    expect(mid.offsetYEm).toBeCloseTo(0.35 * (1 - 0.875), 3);
+    expect(mid.scale).toBe(1);
+    expect(computeCaptionWordPhase('stack', 1, 1.25, 0)).toEqual(
+      { visible: true, scale: 1, rotationDeg: 0, offsetYEm: 0, opacity: 1 });
+  });
+
+  it('the word phase is the identity for every pre-R53 kind (their rendering is untouched)', () => {
+    for (const kind of ['fade', 'pop', 'rise', 'pulse'] as const) {
+      expect(computeCaptionWordPhase(kind, 1, 0.5, 0)).toEqual(
+        { visible: true, scale: 1, rotationDeg: 0, offsetYEm: 0, opacity: 1 });
+      expect(computeCaptionWordPhase(kind, 1, 1.1, 2)).toEqual(
+        { visible: true, scale: 1, rotationDeg: 0, offsetYEm: 0, opacity: 1 });
+    }
+  });
+
+  it('frame level: a slam cue draws words one by one — the second word is absent before its start', () => {
+    const words = [
+      { text: 'ONE', start: 0, end: 1.5 },
+      { text: 'NIGHT', start: 1.5, end: 3 },
+    ];
+    const slam = captionProject({ animation: 'slam', words });
+    const early = frameOps(slam, 0.6).filter((op) => op.startsWith('fillText('));
+    expect(early.some((op) => op.includes('ONE'))).toBe(true);
+    expect(early.some((op) => op.includes('NIGHT'))).toBe(false);
+    const later = frameOps(slam, 1.7).filter((op) => op.startsWith('fillText('));
+    expect(later.some((op) => op.includes('NIGHT'))).toBe(true);
+    // Deterministic — the same frame renders identically twice.
+    expect(frameOps(slam, 1.6).join('\n')).toBe(frameOps(slam, 1.6).join('\n'));
+    // A stack cue hides its un-landed words the same way.
+    const stack = captionProject({ animation: 'stack', words });
+    const stackEarly = frameOps(stack, 0.6).filter((op) => op.startsWith('fillText('));
+    expect(stackEarly.some((op) => op.includes('NIGHT'))).toBe(false);
   });
 });
 

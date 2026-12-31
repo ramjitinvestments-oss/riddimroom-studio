@@ -605,7 +605,7 @@ export interface CaptionTimelineItem extends TimelineItemBase {
    * absent follows the caption style's own animation hint. The exit
    * is not overridable — every cue fades out.
    */
-  animation?: 'off' | 'fade' | 'pop' | 'rise';
+  animation?: 'off' | 'fade' | 'pop' | 'rise' | 'slam' | 'stack' | 'pulse';
   source: 'ai' | 'manual';
   /**
    * Always true in this data model — captions remain editable structured

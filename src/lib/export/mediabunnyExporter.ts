@@ -615,6 +615,157 @@ export async function withStallTimeout<T>(work: Promise<T>, timeoutMs: number, s
   }
 }
 
+// ---------------------------------------------------------------------------
+// R53 — delivery colour range for the Mediabunny path (limited BT.709)
+//
+// The house delivery standard is limited-range BT.709 yuv420p — the
+// canvas/ffmpeg path reaches it in `mp4Transcoder`'s filter chain.
+// This path never passes through ffmpeg, so the range has to be right
+// BEFORE the encoder, and neither layer above the encoder offers a
+// colour knob, verified against mediabunny 1.62.1's bundled types:
+//  - `VideoEncodingConfig` / `VideoEncodingAdditionalOptions`
+//    (node_modules/mediabunny/dist/modules/src/encode.d.ts) have NO
+//    colorSpace member — a CanvasSource cannot be told a colour space.
+//  - WebCodecs `VideoEncoderConfig` likewise has no colorSpace member.
+// What actually decides the MP4's colour description is the ENCODED
+// CHUNK's metadata (`EncodedVideoChunkMetadata.decoderConfig
+// .colorSpace`), which the platform encoder derives from the INPUT
+// FRAME's colorSpace: mediabunny's ISOBMFF muxer writes its `colr`
+// box (nclx) from exactly that decoderConfig (isobmff-boxes.js `colr`),
+// and the AVC SPS the encoder emits follows the same input. A canvas
+// frame is sRGB full-range (measured in Chromium: primaries bt709,
+// transfer iec61966-2-1, matrix rgb, fullRange true) — so an encoder
+// that honours its input's range (the failure seen on the owner's
+// phone: yuvj420p / color_range=pc) produces a full-range file, and an
+// encoder that silently converts produces whatever IT chooses
+// (headless Chromium's software encoder chose smpte170m limited).
+// Neither is a guarantee. The one input every conforming encoder must
+// honour is a frame that is ALREADY limited-range BT.709 YUV: there
+// is no RGB→YUV conversion left for it to get wrong, and its reported
+// colour description is the frame's own. So `encodeFramesToMp4` now
+// converts every canvas frame to I420 in limited-range BT.709 itself
+// (the pure converter below), wrapped as a Mediabunny `VideoSample`
+// carrying LIMITED_BT709_COLOR_SPACE, via the encoding config's
+// `transform.process` hook — the one supported seam where a caller
+// can substitute the exact sample the encoder receives.
+// ---------------------------------------------------------------------------
+
+/** The colour description every Mediabunny-path frame carries: BT.709, limited (TV) range. */
+export const LIMITED_BT709_COLOR_SPACE = {
+  primaries: 'bt709',
+  transfer: 'bt709',
+  matrix: 'bt709',
+  fullRange: false,
+} as const;
+
+/**
+ * Converts one RGBA frame (row stride `strideBytes`, default tightly
+ * packed) to planar I420 in LIMITED-range BT.709: Y in [16, 235],
+ * U/V in [16, 240] centred on 128, chroma averaged over each 2×2
+ * block. Pure and exported for unit tests. Width and height must be
+ * even (the caller enforces this; AVC encoding requires it too).
+ * Coefficients: BT.709 Kr=0.2126, Kb=0.0722; chroma scale factors
+ * 1/(2(1−Kb))=0.5389 and 1/(2(1−Kr))=0.6350, with the limited-range
+ * excursions 219/255 (luma) and 224/255 (chroma).
+ */
+export function rgbaToLimitedBt709I420(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  strideBytes: number = width * 4,
+): Uint8Array {
+  const ySize = width * height;
+  const uvWidth = width / 2;
+  const uvSize = uvWidth * (height / 2);
+  const out = new Uint8Array(ySize + uvSize * 2);
+  const uPlane = out.subarray(ySize, ySize + uvSize);
+  const vPlane = out.subarray(ySize + uvSize);
+  // Chroma for the current pair of rows, per pixel column — averaged
+  // 2×2 into the planes as each row pair completes.
+  const rowU = new Float32Array(width * 2);
+  const rowV = new Float32Array(width * 2);
+  for (let y = 0; y < height; y++) {
+    const rowBase = y * strideBytes;
+    const chromaRow = rowU.subarray((y % 2) * width, (y % 2) * width + width);
+    const chromaRowV = rowV.subarray((y % 2) * width, (y % 2) * width + width);
+    for (let x = 0; x < width; x++) {
+      const i = rowBase + x * 4;
+      const r = rgba[i];
+      const g = rgba[i + 1];
+      const b = rgba[i + 2];
+      const yFull = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      out[y * width + x] = Math.round(16 + (219 / 255) * yFull);
+      chromaRow[x] = 128 + (224 / 255) * 0.5389 * (b - yFull);
+      chromaRowV[x] = 128 + (224 / 255) * 0.635 * (r - yFull);
+    }
+    if (y % 2 === 1) {
+      const uvRow = (y - 1) / 2;
+      for (let ux = 0; ux < uvWidth; ux++) {
+        const x0 = ux * 2;
+        const u = (rowU[x0] + rowU[x0 + 1] + rowU[width + x0] + rowU[width + x0 + 1]) / 4;
+        const v = (rowV[x0] + rowV[x0 + 1] + rowV[width + x0] + rowV[width + x0 + 1]) / 4;
+        uPlane[uvRow * uvWidth + ux] = Math.min(240, Math.max(16, Math.round(u)));
+        vPlane[uvRow * uvWidth + ux] = Math.min(240, Math.max(16, Math.round(v)));
+      }
+    }
+  }
+  return out;
+}
+
+/** The slice of a Mediabunny `VideoSample` the frame process reads. */
+export interface RgbaReadableSample {
+  codedWidth: number;
+  codedHeight: number;
+  timestamp: number;
+  duration: number;
+  allocationSize(options: { format: 'RGBA' }): number;
+  copyTo(
+    destination: Uint8Array,
+    options: { format: 'RGBA' },
+  ): Promise<ReadonlyArray<{ offset: number; stride: number }>>;
+}
+
+/** Builds a `VideoSample` from raw frame data (the real class in the app, a stub in tests). */
+export type VideoSampleFactory = (
+  data: Uint8Array,
+  init: {
+    format: 'I420';
+    codedWidth: number;
+    codedHeight: number;
+    timestamp: number;
+    duration: number;
+    colorSpace: typeof LIMITED_BT709_COLOR_SPACE;
+  },
+) => unknown;
+
+/**
+ * The `transform.process` hook wired into the CanvasSource below:
+ * replaces each incoming canvas sample with an I420 sample whose
+ * pixels AND colour description are limited-range BT.709 (see the
+ * section note). A sample with odd dimensions is returned unchanged —
+ * AVC already refuses odd dimensions upstream in mediabunny's
+ * encoder setup, so that path fails honestly there rather than
+ * silently shipping an unconverted frame at a different size.
+ */
+export function createLimitedBt709FrameProcess(makeSample: VideoSampleFactory) {
+  return async (sample: RgbaReadableSample): Promise<unknown> => {
+    const { codedWidth: width, codedHeight: height } = sample;
+    if (!width || !height || width % 2 !== 0 || height % 2 !== 0) return sample;
+    const rgba = new Uint8Array(sample.allocationSize({ format: 'RGBA' }));
+    const layout = await sample.copyTo(rgba, { format: 'RGBA' });
+    const stride = layout?.[0]?.stride ?? width * 4;
+    const i420 = rgbaToLimitedBt709I420(rgba, width, height, stride);
+    return makeSample(i420, {
+      format: 'I420',
+      codedWidth: width,
+      codedHeight: height,
+      timestamp: sample.timestamp,
+      duration: sample.duration,
+      colorSpace: LIMITED_BT709_COLOR_SPACE,
+    });
+  };
+}
+
 export interface EncodeFramesToMp4Result {
   blob: Blob;
   mimeType: string;
@@ -651,7 +802,7 @@ export async function encodeFramesToMp4(
   };
   const negotiated = options.negotiated ?? (await assertMediabunnyCapabilities(settings));
 
-  const { Output, Mp4OutputFormat, BufferTarget, CanvasSource, AudioBufferSource } =
+  const { Output, Mp4OutputFormat, BufferTarget, CanvasSource, AudioBufferSource, VideoSample } =
     await import('mediabunny');
 
   const target = new BufferTarget();
@@ -668,6 +819,14 @@ export async function encodeFramesToMp4(
     hardwareAcceleration: VIDEO_ENCODER_TUNING.hardwareAcceleration,
     bitrateMode: VIDEO_ENCODER_TUNING.bitrateMode,
     latencyMode: VIDEO_ENCODER_TUNING.latencyMode,
+    // R53 colour gate: every frame is converted to limited-range
+    // BT.709 I420 (pixels + colour description) before the encoder
+    // sees it — see the R53 section above createLimitedBt709FrameProcess.
+    transform: {
+      process: createLimitedBt709FrameProcess(
+        (data, init) => new VideoSample(data, init),
+      ) as never,
+    },
     onEncoderConfig: (config) => {
       videoCodecString = config.codec;
     },
