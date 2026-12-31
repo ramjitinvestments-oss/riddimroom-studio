@@ -1,4 +1,5 @@
 import { bankCtaForGenre, bankSuggestion, genreForContext, splitHeadline, type SuggestionContext } from './suggest';
+import { kindAfterReadout, type ArtworkKind, type ReadoutEvidence } from './analyze';
 import { buildSnapVocabulary, snapLines, type SnapCorrection } from './snap';
 import type { PostGenre } from '../export/socialPosts';
 import type { PromoTexts } from './recipes';
@@ -61,8 +62,13 @@ const HEADLINE_MIN_CONFIDENCE = 55;
 const PHONE_MIN_CONFIDENCE = 20;
 
 const MONTHS = 'JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC';
+// R50: full month/day names too — "SUNDAY JANUARY 3RD" matched
+// neither \bJAN\b nor \bSUN\b, so a spelled-out date line was
+// never recognised as the date line (it became the "headline").
+const MONTHS_FULL = 'JANUARY|FEBRUARY|MARCH|APRIL|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER';
 const DAYS = 'MON|TUE|WED|THU|FRI|SAT|SUN';
-const SUB_HINT = new RegExp(`\\b(${MONTHS}|${DAYS})\\b|\\d{1,2}[:.]\\d{2}|\\b[AP]M\\b|\\b(?:HALL|CENTRE|CENTER|ARENA|CLUB|STREET|AVENUE|ROAD|PARK)\\b|@[\\w.]+|\\.COM|\\.NET`, 'i');
+const DAYS_FULL = 'MONDAY|TUESDAY|WEDNESDAY|THURSDAY|FRIDAY|SATURDAY|SUNDAY';
+const SUB_HINT = new RegExp(`\\b(${MONTHS}|${DAYS})\\b|\\b(?:${MONTHS_FULL}|${DAYS_FULL})\\b|\\d{1,2}[:.]\\d{2}|\\b[AP]M\\b|\\b(?:HALL|CENTRE|CENTER|ARENA|CLUB|STREET|AVENUE|ROAD|PARK)\\b|@[\\w.]+|\\.COM|\\.NET`, 'i');
 const CTA_HINT = /TICKETS|OUT NOW|BOOK NOW|BOOK TODAY|CALL|DM (US|TO|FOR)|RSVP|ORDER NOW|BUY NOW|FREE ENTRY|TALK ABOUT|GET YOURS|SIGN UP|REGISTER/i;
 const PHONE_RE = /\+?[\d][\d\s.()-]{7,}\d/;
 const VERBATIM_CTA_MAX_CHARS = 32;
@@ -100,7 +106,10 @@ const TRADE_WORDS = ['ELECTRICAL', 'PLUMBING', 'FLOORING', 'TILE', 'CONCRETE', '
 
 const GENRE_HINTS: Array<[string, RegExp]> = [
   ['trades', /ELECTRICAL|PLUMBING|FLOORING|REMODELING|ROOFING|\bHVAC\b|HANDYMAN|CONCRETE|PAINTING|CARPENTRY|DRYWALL|\bTILE\b/i],
-  ['soca', /\bSOCA\b|CARNIVAL|FETE/i],
+  // R50: SOCA must also match inside URL-like strings
+  // ("Smoresandsoca.eventbrite.com" — \bSOCA\b can never match
+  // there), so the token counts when a '.' follows it too.
+  ['soca', /\bSOCA\b|SOCA(?=\.)|CARNIVAL|FETE/i],
   ['dancehall', /DANCEHALL|REGGAE|DUB\b/i],
   ['gospel', /GOSPEL|CHURCH|PRAISE|WORSHIP|MINISTRY|\bGOD\b|JESUS|\bSAVED\b|\bFAITH\b|BLESSED|GRACE/i],
   ['realestate', /REALTOR|REAL ESTATE|REALTY|PROPERTIES|LISTING/i],
@@ -269,6 +278,68 @@ function isDesignedPhrase(l: OcrLine): boolean {
   });
 }
 
+/** R50: a line is a FACT line when it carries a date/venue hint, a
+    URL, a phone number, a ZIP, or a street address — the printed
+    facts that distinguish a flyer from a portrait photo, and that
+    are never themselves a headline. */
+const URL_HINT = /https?:\/\/|www\.|\.com\b|\.net\b|eventbrite/i;
+export function isFactLine(text: string): boolean {
+  if (SUB_HINT.test(text) || URL_HINT.test(text)) return true;
+  if (/\b\d{5}(?:-\d{4})?\b/.test(text)) return true;
+  if (/^\d{1,6}\s+[A-Za-z]/.test(text)) return true; // street address
+  const m = text.match(PHONE_RE);
+  if (m && m[0].replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '').length === 10) return true;
+  return false;
+}
+
+/** R50: certified lines — read at headline-grade confidence and
+    clean enough to use verbatim. */
+export function certifiedLines(lines: OcrLine[]): OcrLine[] {
+  return lines.filter((l) => l.confidence >= HEADLINE_MIN_CONFIDENCE && isCleanLine(l.text));
+}
+
+export function readoutEvidence(result: ReadoutResult): ReadoutEvidence {
+  const certified = certifiedLines(result.lines);
+  return {
+    certifiedCleanLines: certified.length,
+    hasFactLine: certified.some((l) => isFactLine(l.text)),
+  };
+}
+
+/** R50: the effective kind once the readout exists — the pixel
+    guess is only the prior (see `kindAfterReadout` in analyze). */
+export function kindForReadout(prior: ArtworkKind, result: ReadoutResult): ArtworkKind {
+  return kindAfterReadout(prior, readoutEvidence(result));
+}
+
+/** R50: ask for the headline whenever the read certified real
+    lines but NO headline — not only when the read was nearly
+    empty (the old <3-lines rule let a fact-rich flyer whose
+    headline read as garbage ship bank copy as its name). */
+export function readoutNeedsHeadlineAsk(result: ReadoutResult): boolean {
+  return !result.headline && certifiedLines(result.lines).length > 0;
+}
+
+/**
+ * R50 INVARIANT, enforced at build time: when the readout certified
+ * lines but no headline, hook fields whose provenance is the stock
+ * bank ('suggested') must not reach a built project as if they were
+ * the artwork's own words. They are cleared here; words the user
+ * typed ('yours') or the art itself supplied ('art') pass through.
+ */
+export function stripBankHooksForBuild(
+  texts: PromoTexts,
+  sources: Partial<Record<'hook1' | 'hook2' | 'sub' | 'cta', FieldSource | 'yours'>>,
+  result: ReadoutResult | null,
+): PromoTexts {
+  if (!result || result.headline || certifiedLines(result.lines).length === 0) return texts;
+  const next: PromoTexts = { ...texts };
+  for (const f of ['hook1', 'hook2'] as const) {
+    if (sources[f] === 'suggested') next[f] = '';
+  }
+  return next;
+}
+
 export function classifyReadout(rawLines: OcrLine[], ctx: SuggestionContext, opts?: { brandName?: string }): ReadoutResult {
   // The phone hunt runs on ALL lines — digits read at lower
   // confidence than display type, and the number is the CTA gold.
@@ -332,7 +403,7 @@ export function classifyReadout(rawLines: OcrLine[], ctx: SuggestionContext, opt
   let subLine = work.find((l) => l !== ctaLine && SUB_HINT.test(l.text));
 
   const headlineCandidates = work.filter(
-    (l) => l !== ctaLine && l !== subLine && l.confidence >= HEADLINE_MIN_CONFIDENCE && isCleanLine(l.text) && isWordLine(l) && l.text.length >= 3 && l.text.length <= 42,
+    (l) => l !== ctaLine && l !== subLine && l.confidence >= HEADLINE_MIN_CONFIDENCE && isCleanLine(l.text) && isWordLine(l) && !isFactLine(l.text) && l.text.length >= 3 && l.text.length <= 42,
   );
   let headline = '';
   let headlineLine: OcrLine | undefined;
@@ -369,7 +440,7 @@ export function classifyReadout(rawLines: OcrLine[], ctx: SuggestionContext, opt
       if (l === H || l === ctaLine || l === subLine || l === phoneLine) continue;
       if (l.confidence < 55 || !isCleanLine(l.text) || !isWordLine(l)) continue;
       if (l.text.length < 3 || l.text.length > 42) continue;
-      if (SUB_HINT.test(l.text) || CTA_HINT.test(l.text)) continue;
+      if (SUB_HINT.test(l.text) || CTA_HINT.test(l.text) || isFactLine(l.text)) continue;
       if (l.text.includes('•') || l.text.includes('·')) continue; // a services row, never a headline
       if (realWordCount(l) < 1) continue;
       let stacked = false;
@@ -526,6 +597,16 @@ export function mergeReadoutFields(
   } else {
     for (const f of fields) {
       if (!touched.has(f) && result.fields[f]) next[f] = result.fields[f] as string;
+    }
+    // R50 INVARIANT (merge-time half): the art HAS words — the read
+    // certified lines — but no headline among them. Any untouched
+    // hook can only be the instant bank fill, so it is cleared
+    // rather than left standing as the artwork's name. User-typed
+    // hooks (touched) are never touched. `stripBankHooksForBuild`
+    // re-enforces this at the build path.
+    if (certifiedLines(result.lines).length > 0) {
+      if (!touched.has('hook1')) next.hook1 = '';
+      if (!touched.has('hook2')) next.hook2 = '';
     }
   }
   return next;

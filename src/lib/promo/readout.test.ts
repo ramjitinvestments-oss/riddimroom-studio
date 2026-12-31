@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyReadout, mergeLineSets, mergeReadoutFields, stripJunkEdges, type OcrLine } from './readout';
+import { classifyReadout, kindForReadout, mergeLineSets, mergeReadoutFields, readoutNeedsHeadlineAsk, stripBankHooksForBuild, stripJunkEdges, type OcrLine } from './readout';
 import { chooseTourStops } from './camera';
 
 // Fixtures are the REAL lines the engine produced in the 2026-10-25
@@ -230,6 +230,92 @@ describe('readout classification on the owner proof fixtures', () => {
     const r = classifyReadout([{ text: 'xQ zZ wobble', confidence: 22, y: 0.05 }], { kind: 'flyer', fileName: 'x.png' });
     expect(r.fields.hook1).toBeUndefined();
     expect(r.lines).toHaveLength(0);
+  });
+});
+
+// R50 fixtures — line sets in the style of the real captures above,
+// built from the R49 diagnosis of the S'mores & Soca flyer: its gold
+// script headline read as garbage at confidence 0, while its date,
+// venue, DJ, address and ticket-URL lines read at 58–69.
+const SMORES: OcrLine[] = [
+  { text: '§m0r3s & $oca!', confidence: 0, y: 0.12 },
+  { text: 'SUNDAY JANUARY 3RD AT PALMS ROYAL', confidence: 68, y: 0.58 },
+  { text: 'DJ EXAMPLE, DJ SECOND, DJ THIRD AND DJ FOURTH LIVE', confidence: 63, y: 0.66 },
+  { text: 'DOORS OPEN AT 9:00 PM', confidence: 62, y: 0.72 },
+  { text: '2145 PALM WAY, KISSIMMEE, FL 34744', confidence: 67, y: 0.78 },
+  { text: 'Smoresandsoca.eventbrite.com', confidence: 58, y: 0.86 },
+];
+
+const FILMSTAR: OcrLine[] = [
+  { text: 'PARTY LIKE A FILMSTAR', confidence: 96, y: 0.12 },
+  { text: 'DANCEHALL X SOCA', confidence: 94, y: 0.3 },
+  { text: 'SAT DEC 20 THE GRAND HALL', confidence: 92, y: 0.82 },
+  { text: 'TICKETS OUT NOW', confidence: 96, y: 0.9 },
+];
+
+describe('R50 — kind after evidence, headline rescue, genre in a URL', () => {
+  it("the S'mores flyer: kind is flyer AFTER the read, whatever its portrait shape said", () => {
+    const r = classifyReadout(SMORES, { kind: 'portrait', fileName: 'smores.jpg' });
+    expect(kindForReadout('portrait', r)).toBe('flyer');
+  });
+
+  it("the S'mores flyer: date + venue surface as the sub field, the URL names the genre", () => {
+    const r = classifyReadout(SMORES, { kind: 'portrait', fileName: 'smores.jpg' });
+    expect(r.fields.sub).toBe('SUNDAY JANUARY 3RD AT PALMS ROYAL');
+    expect(r.sources.sub).toBe('art');
+    expect(r.lines.some((l) => l.text.includes('eventbrite'))).toBe(true);
+    expect(r.genre).toBe('soca'); // SOCA matched inside the ticket URL
+  });
+
+  it("the S'mores flyer: no headline was certified, so the headline-ask fires", () => {
+    const r = classifyReadout(SMORES, { kind: 'portrait', fileName: 'smores.jpg' });
+    expect(r.headline).toBe('');
+    expect(r.fields.hook1).toBeUndefined();
+    expect(readoutNeedsHeadlineAsk(r)).toBe(true);
+  });
+
+  it('INVARIANT: bank hooks cannot survive into a build when no headline was certified', () => {
+    const r = classifyReadout(SMORES, { kind: 'portrait', fileName: 'smores.jpg' });
+    const bankFilled = { hook1: 'ONE NIGHT.', hook2: 'TWO SOUNDS.', sub: 'ONE NIGHT ONLY', cta: 'TICKETS: LINK IN BIO', font: undefined } as never;
+    const merged = mergeReadoutFields(bankFilled, new Set<string>(), r);
+    expect(merged.hook1).toBe('');
+    expect(merged.hook2).toBe('');
+    expect(JSON.stringify(merged)).not.toContain('TWO SOUNDS');
+    // …and the build-path guard clears suggested hooks while
+    // keeping the user's own words and the art's own sub.
+    const built = stripBankHooksForBuild(
+      { hook1: 'ONE NIGHT.', hook2: 'TWO SOUNDS.', sub: r.fields.sub ?? '', cta: 'TICKETS: LINK IN BIO' },
+      { hook1: 'suggested', hook2: 'suggested', sub: 'art', cta: 'suggested' },
+      r,
+    );
+    expect(built.hook1).toBe('');
+    expect(built.hook2).toBe('');
+    expect(built.sub).toBe('SUNDAY JANUARY 3RD AT PALMS ROYAL');
+    const userWords = stripBankHooksForBuild(
+      { hook1: 'MY OWN NAME', hook2: '', sub: '', cta: '' },
+      { hook1: 'yours' },
+      r,
+    );
+    expect(userWords.hook1).toBe('MY OWN NAME');
+  });
+
+  it('the Filmstar flyer keeps its clean read and its flyer kind (regression)', () => {
+    const r = classifyReadout(FILMSTAR, { kind: 'portrait', fileName: 'filmstar.jpg' });
+    // R50: LIKE is in snap's vocabulary now — the headline survives
+    // verbatim (before the fix, snap-to-truth rewrote LIKE → LIVE).
+    expect(r.headline).toBe('PARTY LIKE A FILMSTAR');
+    expect(r.fields.hook1).toBe('PARTY LIKE');
+    expect(r.fields.hook2).toBe('A FILMSTAR');
+    expect(r.fields.sub).toBe('SAT DEC 20 THE GRAND HALL');
+    expect(r.fields.cta).toBe('TICKETS OUT NOW');
+    expect(kindForReadout('portrait', r)).toBe('flyer');
+    expect(readoutNeedsHeadlineAsk(r)).toBe(false);
+  });
+
+  it('a wordless portrait stays a portrait after an empty read', () => {
+    const r = classifyReadout([], { kind: 'portrait', fileName: 'photo.jpg' });
+    expect(kindForReadout('portrait', r)).toBe('portrait');
+    expect(readoutNeedsHeadlineAsk(r)).toBe(false);
   });
 });
 

@@ -26,6 +26,28 @@ export interface PaletteSummary {
   saturation: number;
 }
 
+export type ArtworkKind = 'logo' | 'flyer' | 'portrait';
+
+export interface ReadoutEvidence {
+  /** Lines the OCR read certified as clean, usable words. */
+  certifiedCleanLines: number;
+  /** Any certified line carrying a date, venue, phone or URL —
+      facts a portrait photo does not print. */
+  hasFactLine: boolean;
+}
+
+/**
+ * R50: kind AFTER evidence. `suggestedKind` from pixels is only a
+ * PRIOR (a portrait-shaped flyer and a portrait photo have the same
+ * shape). Once the OCR readout exists it outranks the shape: enough
+ * certified clean lines, or any certified fact line, means this is
+ * printed matter — a flyer — whatever its aspect ratio said.
+ */
+export function kindAfterReadout(prior: ArtworkKind, evidence: ReadoutEvidence): ArtworkKind {
+  if (evidence.certifiedCleanLines >= 3 || evidence.hasFactLine) return 'flyer';
+  return prior;
+}
+
 export interface ArtworkAnalysis {
   width: number;
   height: number;
@@ -35,7 +57,9 @@ export interface ArtworkAnalysis {
   meanLuminance: number;
   /** Content row bands, top to bottom. */
   bands: Band[];
-  suggestedKind: 'logo' | 'flyer' | 'portrait';
+  /** The pixel PRIOR only (R50) — the readout re-decides the kind
+      via `kindAfterReadout` once the artwork's words are read. */
+  suggestedKind: ArtworkKind;
   /** R20: the image's colour story — drives skin suggestion and the
       no-text caption fit when an image carries no words at all. */
   palette: PaletteSummary;

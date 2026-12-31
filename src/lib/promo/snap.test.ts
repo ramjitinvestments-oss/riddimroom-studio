@@ -29,6 +29,14 @@ describe('snap-to-truth', () => {
     expect(lines[0].text).toBe('TICKETS OUT NOW');
   });
 
+  it('never rewrites the true word LIKE into LIVE (R50)', () => {
+    // LIKE is flyer vocabulary in its own right ("PARTY LIKE A …");
+    // before R50 it was absent from BASE_VOCAB and snapped to LIVE.
+    const { lines, corrections } = snapLines([line('PARTY LIKE A FILMSTAR')], buildSnapVocabulary(''));
+    expect(lines[0].text).toBe('PARTY LIKE A FILMSTAR');
+    expect(corrections).toHaveLength(0);
+  });
+
   it('never touches true words, numbers, or short tokens', () => {
     const input = [line('ONE NIGHT ONLY'), line('DEC 20 2026'), line('CALL 727-623-8398')];
     const { lines, corrections } = snapLines(input, buildSnapVocabulary('Rutenberg Realty'));

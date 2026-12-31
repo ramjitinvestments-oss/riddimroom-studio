@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { recordDoorOpen } from '../lib/healthEvents';
 import { useLicenseTier } from '../hooks/useLicenseTier';
 import BrandLogo from './BrandLogo';
-import { analyzeImageFile, recipeBands, sliceBandFiles, type ArtworkAnalysis } from '../lib/promo/analyze';
+import { analyzeImageFile, recipeBands, sliceBandFiles, type ArtworkAnalysis, type ArtworkKind } from '../lib/promo/analyze';
 import {
   buildCountdownProject, buildKineticProject, buildLineupProject, buildLogoProject,
   buildNewsflashProject, buildSlamProject, buildStackProject, buildVersusProject,
@@ -49,7 +49,7 @@ import { transcodeWebmToMp4 } from '../lib/export/mp4Transcoder';
 import { resolveExportSettings } from '../lib/export/quality';
 import { buildSocialPosts, buildSoundGuide, type SocialPost } from '../lib/export/socialPosts';
 import { canExportToday, exportsRemainingToday, recordExport } from '../lib/licensing';
-import { classifyReadout, isCleanLine, mergeReadoutFields, stripJunkEdges, type FieldSource, type OcrLine, type ReadoutResult } from '../lib/promo/readout';
+import { classifyReadout, isCleanLine, kindForReadout, mergeReadoutFields, readoutNeedsHeadlineAsk, stripBankHooksForBuild, stripJunkEdges, type FieldSource, type OcrLine, type ReadoutResult } from '../lib/promo/readout';
 import { loadArtworkFixes, saveArtworkFixes } from '../lib/promo/fixes';
 import type { SnapCorrection } from '../lib/promo/snap';
 import { applyCameraTour, applyHomecoming, applyStageBackdrop } from '../lib/promo/camera';
@@ -172,6 +172,13 @@ const KIND_LABELS: Record<ArtworkAnalysis['suggestedKind'], string> = {
   flyer: 'Flyer / poster',
 };
 
+/** R50: the tappable kind selector's short labels. */
+const KIND_CHIP_LABELS: Record<ArtworkKind, string> = {
+  flyer: 'Flyer / poster',
+  logo: 'Logo',
+  portrait: 'Portrait/photo',
+};
+
 interface PickedFile {
   file: File;
   bitmap: ImageBitmap;
@@ -221,6 +228,12 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
   }, [idToken]);
   const [picked, setPicked] = useState<PickedFile[]>([]);
   const [analysis, setAnalysis] = useState<ArtworkAnalysis | null>(null);
+  /** R50: kind after evidence — the readout's re-decision and the
+      user's own correction both outrank the pixel prior. */
+  const [readKind, setReadKind] = useState<ArtworkKind | null>(null);
+  const [kindOverride, setKindOverride] = useState<ArtworkKind | null>(null);
+  const recipeTouchedRef = useRef(false);
+  const effectiveKind: ArtworkKind = kindOverride ?? readKind ?? analysis?.suggestedKind ?? 'flyer';
   const [recipe, setRecipe] = useState<PromoRecipeId>('kinetic-build');
   const [ratioId, setRatioId] = useState('9:16');
   const [fit, setFit] = useState<'fit' | 'fill'>('fit');
@@ -530,8 +543,20 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
       return next;
     });
     setArtNoWords(false);
+    // R50: the readout re-decides the kind — the pixel shape was
+    // only a prior. The effective kind, the recipe default and the
+    // suggestion context all follow the evidence.
+    const priorKind = suggestCtxRef.current?.kind;
+    if (priorKind) {
+      const decided = kindForReadout(priorKind, result);
+      if (decided !== priorKind) {
+        setReadKind(decided);
+        suggestCtxRef.current = { ...suggestCtxRef.current!, kind: decided };
+        if (!recipeTouchedRef.current) setRecipe(RECIPE_FOR_KIND[decided]);
+      }
+    }
     if (!skinTouchedRef.current) setSkin(suggestedSkinFor(result.genre, suggestCtxRef.current?.kind, paletteRef.current));
-    setNeedsHeadlineAsk(!result.headline && result.lines.length < 3);
+    setNeedsHeadlineAsk(readoutNeedsHeadlineAsk(result));
     setAutoNote(
       result.headline
         ? 'Words read from your artwork itself — tap any line to make it yours.'
@@ -708,6 +733,9 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
         return results;
       });
       setAnalysis(firstAnalysis);
+      setReadKind(null);
+      setKindOverride(null);
+      recipeTouchedRef.current = false;
       if (firstAnalysis) {
         paletteRef.current = {
           warmth: firstAnalysis.palette.warmth,
@@ -724,6 +752,30 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
       setError(err?.message || 'That file could not be read as an image.');
     }
   }, [runSuggestion]);
+
+  /** R50: one tap on the kind selector corrects the kind, the
+      recipe default and the bank/suggestion context together. */
+  const handleKindPick = useCallback((kind: ArtworkKind) => {
+    setKindOverride(kind);
+    setRecipe(RECIPE_FOR_KIND[kind]);
+    const ctx = suggestCtxRef.current;
+    if (!ctx) return;
+    const next = { ...ctx, kind };
+    suggestCtxRef.current = next;
+    // No readout yet: the bank fill follows the corrected kind.
+    // (With a readout, its art-true fields already stand.)
+    if (!lastReadoutRef.current) {
+      const bank = bankSuggestion(next);
+      setTexts((t) => mergeIntoUntouched(t, touchedRef.current, bank));
+      setFieldSources((prev) => {
+        const out = { ...prev };
+        for (const f of ['hook1', 'hook2', 'sub', 'cta'] as SuggestionField[]) {
+          if (!touchedRef.current.has(f) && bank[f]) out[f] = 'suggested';
+        }
+        return out;
+      });
+    }
+  }, []);
 
   /** R23: the SuggestionContext for poster copy — the same
       construction the artwork flow builds in runSuggestion (kind +
@@ -1134,11 +1186,16 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
       const ratio = ASPECT_RATIO_OPTIONS.find((r) => r.id === ratioId) ?? ASPECT_RATIO_OPTIONS[1];
       const first = picked[0];
       const base = cleanName(first.file.name);
+      // R50 INVARIANT: bank hooks labelled 'suggested' never build
+      // when the readout certified lines but no headline — the
+      // build uses only what the user typed/confirmed or the art
+      // itself supplied (see stripBankHooksForBuild in readout).
+      const safeTexts = stripBankHooksForBuild(texts, fieldSources, lastReadoutRef.current);
       const cleanTexts: PromoTexts = {
-        hook1: texts.hook1?.trim() || undefined,
-        hook2: texts.hook2?.trim() || undefined,
-        cta: texts.cta?.trim() || undefined,
-        sub: texts.sub?.trim() || undefined,
+        hook1: safeTexts.hook1?.trim() || undefined,
+        hook2: safeTexts.hook2?.trim() || undefined,
+        cta: safeTexts.cta?.trim() || undefined,
+        sub: safeTexts.sub?.trim() || undefined,
         font: fontFamily,
       };
       const buildOpts = { duration, fit, skin };
@@ -1273,7 +1330,7 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
       setError(err?.message || 'The promo could not be built. Try again.');
       setPhase('ready');
     }
-  }, [currentUser, picked, analysis, fileProblem, ratioId, fit, skin, texts, duration, recipe, tier, onOpenProject, musicOn, ownTrack, musicStart, fontFamily, captionMode, hookTrim, analyzeTrackFile, captionSize]);
+  }, [currentUser, picked, analysis, fileProblem, ratioId, fit, skin, texts, fieldSources, duration, recipe, tier, onOpenProject, musicOn, ownTrack, musicStart, fontFamily, captionMode, hookTrim, analyzeTrackFile, captionSize]);
 
 
   /**
@@ -1388,7 +1445,10 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
     return {
       genre: rctx.genre,
       input: {
-        texts: { hook1: texts.hook1, hook2: texts.hook2, cta: texts.cta, sub: texts.sub },
+        // R50 INVARIANT, campaign path: same build guard as the
+        // single build — suggested bank hooks do not ship when the
+        // readout certified no headline.
+        texts: (() => { const s = stripBankHooksForBuild(texts, fieldSources, lastReadoutRef.current); return { hook1: s.hook1, hook2: s.hook2, cta: s.cta, sub: s.sub }; })(),
         masterRecipe: recipe,
         masterFormatId: ratioId,
         kind,
@@ -1421,7 +1481,7 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
     if (!currentUser || picked.length === 0 || !analysis || fileProblem || campaignRunning) return;
     const uid = currentUser.uid;
     const base = cleanName(picked[0].file.name);
-    const planInput = campaignPlanInput(analysis.suggestedKind);
+    const planInput = campaignPlanInput(effectiveKind);
     const campaignGenre = planInput.genre;
     const plan = planCampaign(planInput.input);
     setCampaignRunning(true);
@@ -1719,7 +1779,7 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
 
   const planPreview: CampaignPlan | null =
     phase !== 'pick' && analysis
-      ? planCampaign(campaignPlanInput(analysis.suggestedKind).input)
+      ? planCampaign(campaignPlanInput(effectiveKind).input)
       : null;
 
   /** R21 factual receipt: every campaign piece + post checked
@@ -1819,8 +1879,20 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
               {analysis && (
                 <div className="text-xs text-white/60 space-y-1">
                   <p>
-                    Detected: <span className="text-white font-bold">{KIND_LABELS[analysis.suggestedKind]}</span>
+                    {kindOverride
+                      ? 'Kind — set by you:'
+                      : readKind
+                        ? 'Detected from the words on it:'
+                        : 'Detecting — still reading your artwork:'}{' '}
+                    <span className="text-white font-bold">{KIND_LABELS[effectiveKind]}</span>
                   </p>
+                  <div className="flex flex-wrap gap-1.5 pt-0.5" role="group" aria-label="Artwork kind — tap to correct">
+                    {(Object.keys(KIND_CHIP_LABELS) as ArtworkKind[]).map((k) => (
+                      <button key={k} type="button" onClick={() => handleKindPick(k)} className={chipCls(effectiveKind === k)}>
+                        {KIND_CHIP_LABELS[k]}
+                      </button>
+                    ))}
+                  </div>
                   {readSummary ? (
                     <p>{readSummary}</p>
                   ) : suggesting ? (
@@ -2214,8 +2286,8 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
               )}
               {needsHeadlineAsk && !texts.hook1 && (
                 <div className="rounded-lg border border-gold/40 bg-gold/10 p-3 space-y-2">
-                  <p className="text-xs text-gold font-bold">Studio couldn't read this artwork's headline.</p>
-                  <p className="text-[11px] text-white/60">Type it exactly as printed — everything else still builds from the read.</p>
+                  <p className="text-xs text-gold font-bold">What's the name on this flyer?</p>
+                  <p className="text-[11px] text-white/60">Studio read the other lines but couldn't certify the headline — type it exactly as printed, or tap a line in “What Studio read” below to place it. Until then the hook lines stay blank rather than borrowed — suggested words are always labelled “Suggested”.</p>
                   <div className="flex gap-2">
                     <input
                       className={inputCls}
@@ -2420,7 +2492,7 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
               <select
                 aria-label="Promo recipe"
                 value={recipe}
-                onChange={(e) => setRecipe(e.target.value as PromoRecipeId)}
+                onChange={(e) => { recipeTouchedRef.current = true; setRecipe(e.target.value as PromoRecipeId); }}
                 className="w-full min-h-[48px] bg-white/5 border border-gold/40 rounded-lg px-3 py-2 text-sm font-bold text-white focus:outline-none focus:border-gold"
               >
                 {RECIPES.map((r) => (
@@ -2535,7 +2607,7 @@ export function PromoPage({ onOpenProject, onBack }: PromoPageProps) {
                 <button onClick={() => setFit('fit')} className={chipCls(fit === 'fit')}>Fit whole art</button>
                 <button onClick={() => setFit('fill')} className={chipCls(fit === 'fill')}>Fill screen</button>
               </div>
-              {fit === 'fill' && analysis?.suggestedKind === 'flyer' && (
+              {fit === 'fill' && effectiveKind === 'flyer' && (
                 <p className="text-xs text-amber-300 mt-2">
                   Fill screen crops the edges — flyer text near the edge may clip. Fit whole art never crops anything.
                 </p>
