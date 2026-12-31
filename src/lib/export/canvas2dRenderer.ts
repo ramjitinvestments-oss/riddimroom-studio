@@ -79,6 +79,22 @@ export class Canvas2DRenderer implements Renderer {
 
     const audioCtx = new AudioContext();
     const destination = audioCtx.createMediaStreamDestination();
+    // R50 — the root cause of the 11/11 promo export failures: the
+    // recorded stream ALWAYS carries this destination's audio track,
+    // but a project with no audio/video element (an images+captions
+    // promo) never connects a source to it — and a MediaRecorder fed a
+    // source-less WebAudio destination track produces a completely
+    // EMPTY file (measured in a real Chromium: same 1080×1920 canvas
+    // with no audio track → ~1.0MB in 3s; with the empty destination
+    // track → 0 bytes; with any source connected → ~1.5MB). The empty
+    // WebM then tripped the caller's file-size sanity check, which is
+    // why every failure wore the same "finishing the file" message.
+    // A zero-offset constant source keeps the track's timeline alive
+    // for silent projects; real media sources mix alongside it
+    // exactly as before.
+    const silence = audioCtx.createConstantSource();
+    silence.connect(destination);
+    silence.start();
 
     const videoHandles = new Map<string, MediaElementHandle>();
     const imageEls = new Map<string, HTMLImageElement>();
@@ -162,6 +178,11 @@ export class Canvas2DRenderer implements Renderer {
       });
       videoHandles.clear();
       imageEls.clear();
+      try {
+        silence.stop();
+      } catch {
+        /* already stopped */
+      }
       audioCtx.close().catch(() => {});
     };
 

@@ -44,6 +44,10 @@ const captureStreamSpy = vi.fn(() => {
   throw new Error('captureStream must not be reached when an image failed to load');
 });
 
+// R50 (empty-recording fix): every constant source the renderer creates,
+// so tests can prove the silent-track anchor exists and is started.
+const constantSources: Array<{ connectedTo: unknown; started: boolean }> = [];
+
 function projectWithImage(): Project {
   return {
     id: 'p1',
@@ -92,11 +96,23 @@ beforeEach(() => {
   FakeImage.presetComplete = false;
   FakeImage.presetNaturalWidth = 0;
   captureStreamSpy.mockClear();
+  constantSources.length = 0;
 
   vi.stubGlobal('Image', FakeImage);
   vi.stubGlobal('AudioContext', class {
     createMediaStreamDestination() {
       return { stream: { getAudioTracks: () => [] } };
+    }
+    createConstantSource() {
+      const node = {
+        connectedTo: null as unknown,
+        started: false,
+        connect(dest: unknown) { node.connectedTo = dest; },
+        start() { node.started = true; },
+        stop() {},
+      };
+      constantSources.push(node);
+      return node;
     }
     async resume() {}
     async close() {}
@@ -144,6 +160,29 @@ describe('Canvas2DRenderer image preload (R50)', () => {
       'Media failed to load (hero-photo.png)',
     );
     expect(captureStreamSpy).not.toHaveBeenCalled();
+  });
+
+  it('a constant silence source is connected to the mix destination and started (empty-recording fix)', async () => {
+    const renderer = new Canvas2DRenderer();
+    const promise = renderer.render(projectWithImage());
+    expect(FakeImage.instances).toHaveLength(1);
+    FakeImage.instances[0].fire('error');
+    await expect(promise).rejects.toThrow('Media failed to load (hero-photo.png)');
+    // The anchor is created up front (before preload), so even a
+    // silent images-only project records a real audio timeline.
+    expect(constantSources).toHaveLength(1);
+    expect(constantSources[0].started).toBe(true);
+    expect(constantSources[0].connectedTo).not.toBeNull();
+  });
+
+  it('the renderer source anchors the mix destination with a constant source', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { dirname, join } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'canvas2dRenderer.ts'), 'utf8');
+    expect(src).toContain('createConstantSource()');
+    expect(src).toContain('silence.connect(destination)');
+    expect(src).toContain('silence.start()');
   });
 
   it('the image branch in source routes its error into failedMedia, not a silent resolve', async () => {
